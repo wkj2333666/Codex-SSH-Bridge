@@ -56,7 +56,15 @@ async fn binary_exposes_antigravity_tools_and_rejects_codex_arguments() {
         &tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"]["properties"]
     };
     assert!(fields("view_file").get("AbsolutePath").is_some());
+    assert!(fields("view_file").get("IsSkillFile").is_none());
+    assert!(fields("write_to_file").get("Description").is_none());
+    assert!(fields("write_to_file").get("IsArtifact").is_none());
+    assert!(fields("replace_file_content").get("Instruction").is_none());
     assert!(fields("run_command").get("WaitMsBeforeAsync").is_some());
+    assert!(fields("run_command").get("shell").is_some());
+    assert!(fields("run_command").get("timeout_ms").is_some());
+    assert!(fields("run_command").get("stdin").is_some());
+    assert!(fields("run_command").get("RequestedTerminalID").is_none());
     assert!(
         fields("multi_replace_file_content")
             .get("ReplacementChunks")
@@ -73,6 +81,12 @@ async fn binary_exposes_antigravity_tools_and_rejects_codex_arguments() {
         .find(|response| response["id"] == 3)
         .unwrap();
     assert_eq!(rejected["result"]["isError"], true);
+    assert!(
+        rejected["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("view_file")
+    );
     drop(input);
     assert!(
         tokio::time::timeout(Duration::from_secs(5), child.wait())

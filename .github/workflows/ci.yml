@@ -135,7 +135,9 @@ jobs:
           test -f .mcp.json.example
           cargo_version="$(cargo +"$RUST_TOOLCHAIN" metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
           plugin_version="$(jq -r '.version' .codex-plugin/plugin.json)"
+          antigravity_plugin_version="$(jq -r '.version' integrations/antigravity/plugin.json)"
           test "$cargo_version" = "$plugin_version"
+          test "$cargo_version" = "$antigravity_plugin_version"
           jq -e '.mcpServers == null' .codex-plugin/plugin.json >/dev/null
           jq -e '.mcpServers["ssh-bridge"].args == ["mcp"]' .mcp.json.example >/dev/null
 
@@ -209,6 +211,7 @@ jobs:
             --test mcp_tools \
             --test performance_acceptance \
             --test mcp_protocol \
+            --test real_ssh \
             --test remote_ops
 
       - name: Collect cold/warm and edit-cache profiles
@@ -259,6 +262,10 @@ jobs:
         env:
           CODEX_SSH_BRIDGE_REQUIRE_REAL_SSH: "1"
         run: |
+          cargo +"$RUST_TOOLCHAIN" test --release --features profile --locked \
+            --test real_ssh \
+            real_localhost_sshd_covers_transport_shell_files_mutation_and_cancellation \
+            -- --nocapture
           cargo +"$RUST_TOOLCHAIN" test --release --features profile,antigravity --locked \
             --test real_ssh \
             real_localhost_sshd_covers_transport_shell_files_mutation_and_cancellation \
