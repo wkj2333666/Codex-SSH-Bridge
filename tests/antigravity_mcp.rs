@@ -31,6 +31,7 @@ async fn binary_exposes_antigravity_tools_and_rejects_codex_patch() {
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"remote_apply_patch","arguments":{"host":"dev","patch":"*** Begin Patch\n*** End Patch"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"remote_edit","arguments":{"host":"dev","path":"/tmp/file","edits":[]}}}),
     ];
     for request in requests {
         input
@@ -39,7 +40,7 @@ async fn binary_exposes_antigravity_tools_and_rejects_codex_patch() {
             .unwrap();
     }
     let mut responses = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         let line = tokio::time::timeout(Duration::from_secs(5), output.next_line())
             .await
             .unwrap()
@@ -75,16 +76,23 @@ async fn binary_exposes_antigravity_tools_and_rejects_codex_patch() {
             .iter()
             .all(|tool| tool["name"] != "remote_apply_patch")
     );
-    let rejected = responses
+
+    let unknown_patch = responses
         .iter()
         .find(|response| response["id"] == 3)
         .unwrap();
-    assert_eq!(rejected["result"]["isError"], true);
+    assert_eq!(unknown_patch["error"]["code"], -32602);
+
+    let invalid_edit = responses
+        .iter()
+        .find(|response| response["id"] == 4)
+        .unwrap();
+    assert_eq!(invalid_edit["result"]["isError"], true);
     assert!(
-        rejected["result"]["content"][0]["text"]
+        invalid_edit["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("remote_edit")
+            .contains("edits")
     );
     drop(input);
     assert!(
