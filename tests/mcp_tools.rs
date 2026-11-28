@@ -870,7 +870,9 @@ fn task8_binary_bootstrap_preserves_exact_limits_and_ownership_chain() {
         "Arc::new(loaded.config)",
         "SshRunner::new(Arc::clone(&config), runtime, output_store)",
         "RemoteBridge::new(runner)",
-        "RemoteMcpTools::new(bridge)",
+        "RemoteMcpTools as BridgeTools",
+        "AntigravityMcpTools as BridgeTools",
+        "BridgeTools::new(bridge)",
         "McpServer::new(tools, max_frame_bytes)",
     ] {
         assert!(
