@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "remote": {
+      "command": "${SSH_BRIDGE_EXECUTABLE}",
+      "args": ["mcp"],
+      "variables": [
+        {
+          "name": "SSH_BRIDGE_EXECUTABLE",
+          "title": "SSH Bridge executable",
+          "description": "Absolute path to bin/codex-ssh-bridge (bin/codex-ssh-bridge.exe on Windows) from an extracted bridge release on the Antigravity execution host."
+        }
+      ]
+    }
+  }
+}
