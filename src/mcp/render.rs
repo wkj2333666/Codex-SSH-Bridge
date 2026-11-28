@@ -614,6 +614,14 @@ pub fn job_logs(
     result: Result<RemoteJobLogsResult, BridgeError>,
     budget: WireBudget,
 ) -> CallToolResult {
+    job_logs_with_record(result, None, budget)
+}
+
+pub(super) fn job_logs_with_record(
+    result: Result<RemoteJobLogsResult, BridgeError>,
+    record: Option<&JobStateRecord>,
+    budget: WireBudget,
+) -> CallToolResult {
     let result = match result {
         Ok(result) => result,
         Err(error) => return render_error(error, budget),
@@ -646,7 +654,7 @@ pub fn job_logs(
         let text = job_logs_text(&stdout_value, &stderr_value);
         let stdout_complete = stdout_len == stdout.len();
         let stderr_complete = stderr_len == stderr.len();
-        let metadata = json!({
+        let mut metadata = json!({
             "job_id":result.logs.job_id.clone(),
             "state":result.logs.state,
             "stdout_next_offset":stdout_start.saturating_add(stdout_len as u64),
@@ -656,6 +664,9 @@ pub fn job_logs(
             "stdout_truncated":result.logs.stdout.truncated,
             "stderr_truncated":result.logs.stderr.truncated,
         });
+        if let Some(record) = record {
+            metadata["exit_code"] = json!(record.exit_code);
+        }
         let rendered = CallToolResult {
             content: vec![TextContent::new(text.clone()).into()],
             structured_content: with_output(metadata.clone(), &text),

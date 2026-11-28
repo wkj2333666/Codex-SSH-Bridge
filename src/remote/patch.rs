@@ -215,22 +215,37 @@ printf 'STATUS=SUCCESS\000SIZE=%s\000MODE=%s\000DEVICE=%s\000INODE=%s\000LINKS=%
 exit 0
 "#;
 
-type ParsedFilePatch = super::codex_patch::CodexFilePatch;
+enum ParsedFilePatch {
+    Codex(super::codex_patch::CodexFilePatch),
+    #[cfg(feature = "antigravity")]
+    Antigravity {
+        path: String,
+        edit: super::antigravity_edit::FileEdit,
+    },
+}
 
 fn patch_path(patch: &ParsedFilePatch) -> &str {
-    &patch.path
+    match patch {
+        ParsedFilePatch::Codex(patch) => &patch.path,
+        #[cfg(feature = "antigravity")]
+        ParsedFilePatch::Antigravity { path, .. } => path,
+    }
 }
 
 fn move_path(patch: &ParsedFilePatch) -> Option<&str> {
-    patch.move_path.as_deref()
+    match patch {
+        ParsedFilePatch::Codex(patch) => patch.move_path.as_deref(),
+        #[cfg(feature = "antigravity")]
+        ParsedFilePatch::Antigravity { .. } => None,
+    }
 }
 
 fn mutation_paths(patch: &ParsedFilePatch) -> Vec<String> {
     match move_path(patch) {
         Some(destination) if destination != patch_path(patch) => {
-            vec![destination.to_owned(), patch.path.clone()]
+            vec![destination.to_owned(), patch_path(patch).to_owned()]
         }
-        _ => vec![patch.path.clone()],
+        _ => vec![patch_path(patch).to_owned()],
     }
 }
 
@@ -284,8 +299,8 @@ pub(super) fn write_conflict(message: &'static str) -> BridgeError {
 }
 
 #[derive(Debug)]
-struct ResolvedFilePatch {
-    patch: ParsedFilePatch,
+struct ResolvedFilePatch<'a> {
+    patch: &'a ParsedFilePatch,
     source: super::write::PreparedMutationPath,
     destination: Option<super::write::PreparedMutationPath>,
 }
@@ -327,19 +342,19 @@ enum PreparedMutation {
     Delete(Box<super::write::ResolvedDelete>),
 }
 
-fn resolve_patch_files(
+fn resolve_patch_files<'a>(
     bridge: &RemoteBridge,
     host: &str,
-    patches: Vec<ParsedFilePatch>,
-) -> BridgeResult<Vec<ResolvedFilePatch>> {
+    patches: &'a [ParsedFilePatch],
+) -> BridgeResult<Vec<ResolvedFilePatch<'a>>> {
     patches
-        .into_iter()
+        .iter()
         .map(|patch| {
-            let failed_path = patch_path(&patch).to_owned();
+            let failed_path = patch_path(patch).to_owned();
             (|| {
-                let source = super::write::prepare_patch_path(bridge, host, patch_path(&patch))?;
-                let destination = match move_path(&patch) {
-                    Some(destination) if destination != patch_path(&patch) => Some(
+                let source = super::write::prepare_patch_path(bridge, host, patch_path(patch))?;
+                let destination = match move_path(patch) {
+                    Some(destination) if destination != patch_path(patch) => Some(
                         super::write::prepare_patch_path(bridge, host, destination).map_err(
                             |mut error| {
                                 error.details.failed_path = Some(destination.to_owned());
@@ -605,20 +620,68 @@ pub(super) async fn apply_patch(
     request: ApplyPatchRequest,
     cancel: CancellationToken,
 ) -> BridgeResult<ApplyPatchResult> {
-    if !bridge.edit_buffering_enabled {
-        return apply_patch_immediate(bridge, request, cancel).await;
-    }
-    let immediate_request = request.clone();
     let ApplyPatchRequest { host, patch } = request;
-    bridge.runner.config().require_discovered_alias(&host)?;
+    let payload_bytes = patch.len();
+    let maximum_bytes = patch_limit(bridge, &host, payload_bytes)?;
+    let patches = super::codex_patch::parse_codex_patch(&patch, &host)?
+        .into_iter()
+        .map(ParsedFilePatch::Codex)
+        .collect::<Vec<_>>();
+    drop(patch);
+    apply_parsed_patch(bridge, host, &patches, payload_bytes, maximum_bytes, cancel).await
+}
+
+#[cfg(feature = "antigravity")]
+pub(super) async fn apply_file_edit(
+    bridge: &RemoteBridge,
+    host: String,
+    path: String,
+    edit: super::antigravity_edit::FileEdit,
+    cancel: CancellationToken,
+) -> BridgeResult<ApplyPatchResult> {
+    validate_absolute_patch_path(&path)?;
+    let payload_bytes = edit.payload_bytes();
+    let maximum_bytes = patch_limit(bridge, &host, payload_bytes)?;
+    let patches = [ParsedFilePatch::Antigravity { path, edit }];
+    apply_parsed_patch(bridge, host, &patches, payload_bytes, maximum_bytes, cancel).await
+}
+
+fn patch_limit(bridge: &RemoteBridge, host: &str, payload_bytes: usize) -> BridgeResult<usize> {
+    bridge.runner.config().require_discovered_alias(host)?;
     let maximum_bytes = bridge.runner.config().limits().max_write_bytes;
-    if patch.len() > maximum_bytes {
+    if payload_bytes > maximum_bytes {
         return Err(patch_too_large(
             "patch exceeds the effective host write limit",
         ));
     }
-    let payload_bytes = patch.len();
-    let patches = super::codex_patch::parse_codex_patch(&patch, &host)?;
+    Ok(maximum_bytes)
+}
+
+fn apply_file(
+    base: Option<&[u8]>,
+    patch: &ParsedFilePatch,
+    limit: usize,
+) -> BridgeResult<PatchedFile> {
+    match patch {
+        ParsedFilePatch::Codex(patch) => super::codex_patch::apply_codex_file(base, patch, limit),
+        #[cfg(feature = "antigravity")]
+        ParsedFilePatch::Antigravity { edit, .. } => {
+            edit.apply(base, limit).map(PatchedFile::Write)
+        }
+    }
+}
+
+async fn apply_parsed_patch(
+    bridge: &RemoteBridge,
+    host: String,
+    patches: &[ParsedFilePatch],
+    payload_bytes: usize,
+    maximum_bytes: usize,
+    cancel: CancellationToken,
+) -> BridgeResult<ApplyPatchResult> {
+    if !bridge.edit_buffering_enabled {
+        return apply_patch_immediate(bridge, host, patches, maximum_bytes, cancel).await;
+    }
     let all_paths = patches.iter().flat_map(mutation_paths).collect::<Vec<_>>();
     let resolved = resolve_patch_files(bridge, &host, patches)
         .map_err(|error| attach_preparation_progress(error, None, &all_paths))?;
@@ -636,13 +699,13 @@ pub(super) async fn apply_patch(
         if cancel.is_cancelled() {
             return Err(attach_preparation_progress(
                 BridgeError::new(ErrorCode::Cancelled, "remote patch was cancelled", false),
-                Some(patch_path(&file.patch)),
+                Some(patch_path(file.patch)),
                 &all_paths,
             ));
         }
         let source_key = CacheKey {
             host: host.clone(),
-            path: patch_path(&file.patch).to_owned(),
+            path: patch_path(file.patch).to_owned(),
         };
         let source_current = match bridge
             .edit_cache
@@ -650,7 +713,7 @@ pub(super) async fn apply_patch(
             .await
             .map_err(edit_bridge_error)
             .map_err(|error| {
-                attach_preparation_progress(error, Some(patch_path(&file.patch)), &all_paths)
+                attach_preparation_progress(error, Some(patch_path(file.patch)), &all_paths)
             })? {
             LoadEntryDisposition::Cached(current) => current,
             LoadEntryDisposition::ImmediateWriteRequired => {
@@ -659,13 +722,15 @@ pub(super) async fn apply_patch(
                     .flush_host(&host)
                     .await
                     .map_err(edit_bridge_error)?;
-                let result = apply_patch_immediate(bridge, immediate_request, cancel).await?;
+                let result =
+                    apply_patch_immediate(bridge, host.clone(), patches, maximum_bytes, cancel)
+                        .await?;
                 bridge.edit_cache.invalidate_clean_host(&host).await;
                 return Ok(result);
             }
         };
-        let destination_current = if let Some(destination) = move_path(&file.patch) {
-            if destination == patch_path(&file.patch) {
+        let destination_current = if let Some(destination) = move_path(file.patch) {
+            if destination == patch_path(file.patch) {
                 None
             } else {
                 let destination_key = CacheKey {
@@ -687,8 +752,14 @@ pub(super) async fn apply_patch(
                             .flush_host(&host)
                             .await
                             .map_err(edit_bridge_error)?;
-                        let result =
-                            apply_patch_immediate(bridge, immediate_request, cancel).await?;
+                        let result = apply_patch_immediate(
+                            bridge,
+                            host.clone(),
+                            patches,
+                            maximum_bytes,
+                            cancel,
+                        )
+                        .await?;
                         bridge.edit_cache.invalidate_clean_host(&host).await;
                         return Ok(result);
                     }
@@ -706,13 +777,13 @@ pub(super) async fn apply_patch(
             )),
             DesiredState::Deleted => None,
         };
-        let output = super::codex_patch::apply_codex_file(
+        let output = apply_file(
             base.map(|(bytes, _sha256)| bytes),
-            &file.patch,
+            file.patch,
             remaining_output_bytes,
         )
         .map_err(|error| {
-            attach_preparation_progress(error, Some(patch_path(&file.patch)), &all_paths)
+            attach_preparation_progress(error, Some(patch_path(file.patch)), &all_paths)
         })?;
         let desired = match output {
             PatchedFile::Write(bytes) => {
@@ -721,7 +792,7 @@ pub(super) async fn apply_patch(
                     .ok_or_else(|| {
                         attach_preparation_progress(
                             patch_too_large("patch outputs exceed the aggregate write limit"),
-                            Some(patch_path(&file.patch)),
+                            Some(patch_path(file.patch)),
                             &all_paths,
                         )
                     })?;
@@ -733,7 +804,7 @@ pub(super) async fn apply_patch(
             let DesiredState::Present(bytes) = desired else {
                 return Err(attach_preparation_progress(
                     invalid_patch("Codex patch move did not produce file content"),
-                    Some(patch_path(&file.patch)),
+                    Some(patch_path(file.patch)),
                     &all_paths,
                 ));
             };
@@ -783,7 +854,8 @@ pub(super) async fn apply_patch(
                 .flush_host(&host)
                 .await
                 .map_err(edit_bridge_error)?;
-            let result = apply_patch_immediate(bridge, immediate_request, cancel).await?;
+            let result =
+                apply_patch_immediate(bridge, host.clone(), patches, maximum_bytes, cancel).await?;
             bridge.edit_cache.invalidate_clean_host(&host).await;
             Ok(result)
         }
@@ -792,19 +864,11 @@ pub(super) async fn apply_patch(
 
 async fn apply_patch_immediate(
     bridge: &RemoteBridge,
-    request: ApplyPatchRequest,
+    host: String,
+    patches: &[ParsedFilePatch],
+    maximum_bytes: usize,
     cancel: CancellationToken,
 ) -> BridgeResult<ApplyPatchResult> {
-    let ApplyPatchRequest { host, patch } = request;
-    bridge.runner.config().require_discovered_alias(&host)?;
-    let maximum_bytes = bridge.runner.config().limits().max_write_bytes;
-    if patch.len() > maximum_bytes {
-        return Err(patch_too_large(
-            "patch exceeds the effective host write limit",
-        ));
-    }
-    let patches = super::codex_patch::parse_codex_patch(&patch, &host)?;
-    drop(patch);
     let all_paths = patches.iter().flat_map(mutation_paths).collect::<Vec<_>>();
     let resolved = resolve_patch_files(bridge, &host, patches)
         .map_err(|error| attach_preparation_progress(error, None, &all_paths))?;
@@ -833,7 +897,7 @@ async fn apply_patch_immediate(
         .await
         .map_err(|error| {
             attach_optional_remote_context(
-                attach_preparation_progress(error, Some(patch_path(&file.patch)), &all_paths),
+                attach_preparation_progress(error, Some(patch_path(file.patch)), &all_paths),
                 operation_context.as_ref(),
             )
         })?;
@@ -843,7 +907,7 @@ async fn apply_patch_immediate(
             return Err(attach_remote_context(
                 attach_preparation_progress(
                     BridgeError::read_conflict(),
-                    Some(patch_path(&file.patch)),
+                    Some(patch_path(file.patch)),
                     &all_paths,
                 ),
                 &snapshot_context,
@@ -857,7 +921,7 @@ async fn apply_patch_immediate(
                         attach_remote_context(
                             attach_preparation_progress(
                                 patch_too_large("patch bases exceed the aggregate write limit"),
-                                Some(patch_path(&file.patch)),
+                                Some(patch_path(file.patch)),
                                 &all_paths,
                             ),
                             &snapshot_context,
@@ -868,11 +932,8 @@ async fn apply_patch_immediate(
             operation_context = Some(snapshot_context);
         }
         let destination = if let Some(destination_path) = &file.destination {
-            let display_path = file
-                .patch
-                .move_path
-                .as_deref()
-                .expect("resolved move destination has no patch path");
+            let display_path =
+                move_path(file.patch).expect("resolved move destination has no patch path");
             let (destination, destination_context) = snapshot_file(
                 bridge,
                 &host,
@@ -942,12 +1003,12 @@ async fn apply_patch_immediate(
     let mut outputs = Vec::with_capacity(resolved.len());
     let mut remaining_output_bytes = maximum_bytes;
     for (file, snapshots) in resolved.into_iter().zip(snapshots) {
-        let output = super::codex_patch::apply_codex_file(
+        let output = apply_file(
             snapshots.source.base().map(|(bytes, _sha256)| bytes),
-            &file.patch,
+            file.patch,
             remaining_output_bytes,
         )
-        .map_err(|error| attach_after_snapshots(error, Some(file.patch.path.clone())))?;
+        .map_err(|error| attach_after_snapshots(error, Some(patch_path(file.patch).to_owned())))?;
         if let PatchedFile::Write(bytes) = &output {
             remaining_output_bytes =
                 remaining_output_bytes
@@ -955,7 +1016,7 @@ async fn apply_patch_immediate(
                     .ok_or_else(|| {
                         attach_after_snapshots(
                             patch_too_large("patch outputs exceed the aggregate write limit"),
-                            Some(file.patch.path.clone()),
+                            Some(patch_path(file.patch).to_owned()),
                         )
                     })?;
         }
@@ -964,13 +1025,10 @@ async fn apply_patch_immediate(
 
     let mut prepared_mutations = Vec::with_capacity(all_paths.len());
     for (file, output, snapshots) in outputs {
-        let source_path = file.patch.path.clone();
+        let source_path = patch_path(file.patch).to_owned();
         let source_expected_sha256 = snapshots.source.sha256().map(str::to_owned);
         if let Some(destination) = file.destination {
-            let destination_path = file
-                .patch
-                .move_path
-                .as_deref()
+            let destination_path = move_path(file.patch)
                 .expect("resolved move destination has no patch path")
                 .to_owned();
             let bytes = match output {
@@ -1025,17 +1083,11 @@ async fn apply_patch_immediate(
 
         let prepared = match output {
             PatchedFile::Write(bytes) => {
-                let mode = match file.patch.operation {
-                    FilePatchOperation::Create => WriteMode::Create,
-                    FilePatchOperation::Update => WriteMode::Replace {
-                        expected_sha256: source_expected_sha256,
+                let mode = match source_expected_sha256 {
+                    Some(sha256) => WriteMode::Replace {
+                        expected_sha256: Some(sha256),
                     },
-                    FilePatchOperation::Delete => {
-                        return Err(attach_after_snapshots(
-                            invalid_patch("patch delete produced a write frame"),
-                            Some(source_path),
-                        ));
-                    }
+                    None => WriteMode::Create,
                 };
                 let content = String::from_utf8(bytes).map_err(|_| {
                     attach_after_snapshots(

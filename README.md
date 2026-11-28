@@ -64,8 +64,10 @@ There is no Python runtime or remote build step.
 GitHub Actions runs formatting, Clippy, the full test suite, release builds,
 and source-package checks. Release archives are published from version tags.
 
-Google Antigravity can launch the same bridge binary over stdio. The
-[Antigravity integration](integrations/antigravity/README.md) includes an
+Release tags build a Codex edition and an Antigravity edition for each target.
+Both share the remote helpers. The Antigravity edition is compiled with Cargo's
+`antigravity` feature and packaged as `codex-ssh-bridge-antigravity-<version>-<target>`.
+The [Antigravity integration](integrations/antigravity/README.md) includes an
 installable plugin and a manual MCP configuration example.
 
 The release tag must match the version in `Cargo.toml`; for example:

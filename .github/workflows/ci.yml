@@ -51,6 +51,13 @@ jobs:
         shell: bash
         run: target/${{ matrix.target }}/release/${{ matrix.binary }} --help
 
+      - name: Build and smoke-test native Antigravity release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_TOOLCHAIN" build --release --locked --target ${{ matrix.target }} --bin codex-ssh-bridge --features antigravity
+          target/${{ matrix.target }}/release/${{ matrix.binary }} --help
+
   quality:
     name: Rust quality and tests
     # Keep the validated GNU-utility baseline stable as ubuntu-latest migrates.
@@ -112,7 +119,12 @@ jobs:
           CODEX_SSH_BRIDGE_PERSISTENT_HELPER_INTEGRATION: "1"
           # Isolate process-heavy fixtures that assert short transport deadlines.
           RUST_TEST_THREADS: "1"
-        run: cargo +"$RUST_TOOLCHAIN" test --all-targets --all-features --locked
+        run: cargo +"$RUST_TOOLCHAIN" test --all-targets --features profile --locked
+
+      - name: Test Antigravity build
+        env:
+          RUST_TEST_THREADS: "1"
+        run: cargo +"$RUST_TOOLCHAIN" test --features antigravity --locked --lib --test antigravity_mcp
 
       - name: Validate source package metadata
         shell: bash
@@ -197,7 +209,6 @@ jobs:
             --test mcp_tools \
             --test performance_acceptance \
             --test mcp_protocol \
-            --test real_ssh \
             --test remote_ops
 
       - name: Collect cold/warm and edit-cache profiles
@@ -248,7 +259,7 @@ jobs:
         env:
           CODEX_SSH_BRIDGE_REQUIRE_REAL_SSH: "1"
         run: |
-          cargo +"$RUST_TOOLCHAIN" test --release --features profile --locked \
+          cargo +"$RUST_TOOLCHAIN" test --release --features profile,antigravity --locked \
             --test real_ssh \
             real_localhost_sshd_covers_transport_shell_files_mutation_and_cancellation \
             -- --nocapture

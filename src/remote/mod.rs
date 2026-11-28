@@ -20,6 +20,8 @@ use crate::output::{
 use crate::path::RemotePath;
 use crate::ssh::{FixedRunRequest, FixedRunResult, HelperMode, SshRunner};
 
+#[cfg(feature = "antigravity")]
+pub(crate) mod antigravity_edit;
 mod codex_patch;
 mod edit_cache;
 mod edit_sync;
@@ -437,6 +439,17 @@ impl RemoteBridge {
         cancel: CancellationToken,
     ) -> BridgeResult<ApplyPatchResult> {
         patch::apply_patch(self, request, cancel).await
+    }
+
+    #[cfg(feature = "antigravity")]
+    pub(crate) async fn apply_file_edit(
+        &self,
+        host: String,
+        path: String,
+        edit: antigravity_edit::FileEdit,
+        cancel: CancellationToken,
+    ) -> BridgeResult<ApplyPatchResult> {
+        patch::apply_file_edit(self, host, path, edit, cancel).await
     }
 
     #[allow(dead_code, reason = "reserved for the internal Task 6 patch workflow")]
