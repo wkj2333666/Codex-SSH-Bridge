@@ -5,7 +5,7 @@ This plugin connects Antigravity to the SSH Bridge over stdio. It uses the Antig
 ## Install
 
 1. Extract the `codex-ssh-bridge-antigravity-<version>-<target>` [release archive](https://github.com/wkj2333666/Codex-SSH-Bridge/releases) matching the machine running the Antigravity agent. Keep `remote-helpers/` next to `bin/`.
-2. In a source checkout, run `agy plugin install ./integrations/antigravity`. For the Antigravity plugin ZIP, extract it and pass the directory containing `plugin.json` to `agy plugin install`.
+2. Pass the directory containing `plugin.json` to `agy plugin install`. This can be the extracted Antigravity release, the extracted plugin-only ZIP, or `./integrations/antigravity` in a source checkout.
 3. Enable **SSH Bridge** in Antigravity App under **Customizations → Installed**, or in the CLI via `/plugin`. Set **SSH Bridge executable** to the absolute path of `bin/codex-ssh-bridge-antigravity` (append `.exe` on Windows) on that machine.
 4. Check `/mcp` in the CLI or the MCP Servers settings in the App. The plugin registers `ssh-bridge_remote`. Ask Antigravity to list your SSH aliases as a first check.
 

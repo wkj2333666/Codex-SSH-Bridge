@@ -215,6 +215,7 @@ printf 'STATUS=SUCCESS\000SIZE=%s\000MODE=%s\000DEVICE=%s\000INODE=%s\000LINKS=%
 exit 0
 "#;
 
+#[derive(Debug)]
 enum ParsedFilePatch {
     Codex(super::codex_patch::CodexFilePatch),
     #[cfg(feature = "antigravity")]
