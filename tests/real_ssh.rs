@@ -998,7 +998,7 @@ async fn verify_antigravity_tools(bridge: Arc<RemoteBridge>, root: &str) {
     .await;
     assert!(!viewed.is_error, "{viewed:?}");
     assert!(
-        viewed.structured_content.unwrap()["output"]
+        viewed.structured_content["output"]
             .as_str()
             .unwrap()
             .contains("second")
@@ -1011,7 +1011,7 @@ async fn verify_antigravity_tools(bridge: Arc<RemoteBridge>, root: &str) {
     .await;
     assert!(!read_on_disk.is_error, "{read_on_disk:?}");
     assert!(
-        read_on_disk.structured_content.unwrap()["output"]
+        read_on_disk.structured_content["output"]
             .as_str()
             .unwrap()
             .contains("first\nsecond\nlast")
@@ -1023,7 +1023,7 @@ async fn verify_antigravity_tools(bridge: Arc<RemoteBridge>, root: &str) {
     )
     .await;
     assert!(!started.is_error, "{started:?}");
-    let started = started.structured_content.unwrap();
+    let started = started.structured_content;
     assert_eq!(started["state"], "running");
     let id = &started["job_id"];
     let cancelled = call("remote_job_cancel", json!({"host":BASH_HOST,"job_id":id})).await;
