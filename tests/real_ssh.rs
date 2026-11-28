@@ -975,37 +975,39 @@ async fn verify_antigravity_tools(bridge: Arc<RemoteBridge>, root: &str) {
     };
     let path = format!("{root}/antigravity.txt");
     let created = call(
-        "write_to_file",
+        "remote_write",
         json!({
-            "host":BASH_HOST,"TargetFile":path,"Overwrite":true,"CodeContent":"old\nkeep\nold\n"
+            "host":BASH_HOST,"path":path,"content":"old\nkeep\nold\n","encoding":"utf8","mode":{"kind":"create"}
         }),
     )
     .await;
     assert!(!created.is_error, "{created:?}");
     let edited = call(
-        "multi_replace_file_content",
+        "remote_edit",
         json!({
-            "host":BASH_HOST,"TargetFile":path,
-            "ReplacementChunks":[
-                {"StartLine":1,"EndLine":1,"TargetContent":"old","ReplacementContent":"first"},
-                {"StartLine":3,"EndLine":3,"TargetContent":"old","ReplacementContent":"last"}
+            "host":BASH_HOST,"path":path,
+            "edits":[
+                {"start_line":1,"end_line":1,"target":"old","replacement":"first"},
+                {"start_line":3,"end_line":3,"target":"old","replacement":"last"}
             ]
         }),
     )
     .await;
     assert!(!edited.is_error, "{edited:?}");
     let edited = call(
-        "replace_file_content",
+        "remote_edit",
         json!({
-            "host":BASH_HOST,"TargetFile":path,
-            "StartLine":2,"EndLine":2,"TargetContent":"keep","ReplacementContent":"second"
+            "host":BASH_HOST,"path":path,
+            "edits":[
+                {"start_line":2,"end_line":2,"target":"keep","replacement":"second"}
+            ]
         }),
     )
     .await;
     assert!(!edited.is_error, "{edited:?}");
     let viewed = call(
-        "view_file",
-        json!({"host":BASH_HOST,"AbsolutePath":path,"StartLine":2,"EndLine":2}),
+        "remote_read",
+        json!({"host":BASH_HOST,"paths":[path],"start_line":2,"max_lines":1}),
     )
     .await;
     assert!(!viewed.is_error, "{viewed:?}");
@@ -1017,8 +1019,8 @@ async fn verify_antigravity_tools(bridge: Arc<RemoteBridge>, root: &str) {
     );
 
     let read_on_disk = call(
-        "run_command",
-        json!({"host":BASH_HOST,"Cwd":root,"CommandLine":"cat antigravity.txt","shell":"sh"}),
+        "remote_run",
+        json!({"host":BASH_HOST,"cwd":root,"command":"cat antigravity.txt","shell":"sh"}),
     )
     .await;
     assert!(!read_on_disk.is_error, "{read_on_disk:?}");
@@ -1030,8 +1032,8 @@ async fn verify_antigravity_tools(bridge: Arc<RemoteBridge>, root: &str) {
     );
 
     let started = call(
-        "run_command",
-        json!({"host":BASH_HOST,"Cwd":root,"CommandLine":"sleep 20","WaitMsBeforeAsync":0}),
+        "remote_run",
+        json!({"host":BASH_HOST,"cwd":root,"command":"sleep 20","wait_ms":0}),
     )
     .await;
     assert!(!started.is_error, "{started:?}");

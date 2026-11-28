@@ -9,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 #[tokio::test]
-async fn binary_exposes_antigravity_tools_and_rejects_codex_arguments() {
+async fn binary_exposes_antigravity_tools_and_rejects_codex_patch() {
     let private = tempfile::tempdir().unwrap();
     let config = private.path().join("config.toml");
     std::fs::write(&config, "version = 2\n").unwrap();
@@ -30,7 +30,7 @@ async fn binary_exposes_antigravity_tools_and_rejects_codex_arguments() {
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"antigravity-smoke","version":"1"}}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"view_file","arguments":{"host":"dev","paths":["/tmp/file"]}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"remote_apply_patch","arguments":{"host":"dev","patch":"*** Begin Patch\n*** End Patch"}}}),
     ];
     for request in requests {
         input
@@ -55,26 +55,25 @@ async fn binary_exposes_antigravity_tools_and_rejects_codex_arguments() {
     let fields = |name: &str| {
         &tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"]["properties"]
     };
-    assert!(fields("view_file").get("AbsolutePath").is_some());
-    assert!(fields("view_file").get("IsSkillFile").is_none());
-    assert!(fields("write_to_file").get("Description").is_none());
-    assert!(fields("write_to_file").get("IsArtifact").is_none());
-    assert!(fields("replace_file_content").get("Instruction").is_none());
-    assert!(fields("run_command").get("WaitMsBeforeAsync").is_some());
-    assert!(fields("run_command").get("shell").is_some());
-    assert!(fields("run_command").get("timeout_ms").is_some());
-    assert!(fields("run_command").get("stdin").is_some());
-    assert!(fields("run_command").get("RequestedTerminalID").is_none());
-    assert!(
-        fields("multi_replace_file_content")
-            .get("ReplacementChunks")
-            .is_some()
-    );
+    assert!(fields("remote_read").get("paths").is_some());
+    assert!(fields("remote_write").get("path").is_some());
+    assert!(fields("remote_list").get("path").is_some());
+    assert!(fields("remote_edit").get("edits").is_some());
+    assert!(fields("remote_run").get("wait_ms").is_some());
+    assert!(fields("remote_run").get("persistent").is_some());
+    assert!(fields("remote_run").get("shell").is_some());
+    assert!(fields("remote_run").get("timeout_ms").is_some());
+    assert!(fields("remote_run").get("stdin").is_some());
     assert!(fields("remote_forward_port").get("remote_port").is_some());
     assert!(
         tools
             .iter()
-            .all(|tool| tool["name"] != "remote_apply_patch" && tool["name"] != "remote_run")
+            .all(|tool| tool["name"].as_str().unwrap().starts_with("remote_"))
+    );
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool["name"] != "remote_apply_patch")
     );
     let rejected = responses
         .iter()
@@ -85,7 +84,7 @@ async fn binary_exposes_antigravity_tools_and_rejects_codex_arguments() {
         rejected["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("view_file")
+            .contains("remote_edit")
     );
     drop(input);
     assert!(

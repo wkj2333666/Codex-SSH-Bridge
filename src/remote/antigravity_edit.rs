@@ -6,9 +6,8 @@ use crate::error::BridgeResult;
 use super::patch::{MAX_PATCH_HUNKS, invalid_patch, patch_too_large, write_conflict};
 
 #[derive(Debug)]
-pub(crate) enum FileEdit {
-    Write { content: String, overwrite: bool },
-    Replace(Vec<Replacement>),
+pub(crate) struct FileEdit {
+    pub replacements: Vec<Replacement>,
 }
 
 #[derive(Debug)]
@@ -22,37 +21,21 @@ pub(crate) struct Replacement {
 
 impl FileEdit {
     pub(super) fn payload_bytes(&self) -> usize {
-        match self {
-            Self::Write { content, .. } => content.len(),
-            Self::Replace(chunks) => chunks.iter().fold(0usize, |total, chunk| {
-                total
-                    .saturating_add(chunk.target.len())
-                    .saturating_add(chunk.replacement.len())
-            }),
-        }
+        self.replacements.iter().fold(0usize, |total, chunk| {
+            total
+                .saturating_add(chunk.target.len())
+                .saturating_add(chunk.replacement.len())
+        })
     }
 
     pub(super) fn apply(&self, base: Option<&[u8]>, limit: usize) -> BridgeResult<Vec<u8>> {
-        match self {
-            Self::Write { content, overwrite } => {
-                if base.is_some() && !overwrite {
-                    return Err(write_conflict("TargetFile already exists"));
-                }
-                if content.len() > limit {
-                    return Err(patch_too_large("written file exceeds the output limit"));
-                }
-                Ok(content.as_bytes().to_vec())
-            }
-            Self::Replace(chunks) => {
-                let base = base.ok_or_else(|| write_conflict("TargetFile does not exist"))?;
-                if base.contains(&0) {
-                    return Err(invalid_patch("TargetFile contains NUL"));
-                }
-                let base = std::str::from_utf8(base)
-                    .map_err(|_| invalid_patch("TargetFile is not UTF-8"))?;
-                apply_replacements(base, chunks, limit)
-            }
+        let base = base.ok_or_else(|| write_conflict("target file does not exist"))?;
+        if base.contains(&0) {
+            return Err(invalid_patch("target file contains NUL"));
         }
+        let base =
+            std::str::from_utf8(base).map_err(|_| invalid_patch("target file is not UTF-8"))?;
+        apply_replacements(base, &self.replacements, limit)
     }
 }
 
@@ -60,7 +43,7 @@ fn apply_replacements(base: &str, chunks: &[Replacement], limit: usize) -> Bridg
     let mut boundaries = BTreeMap::new();
     for chunk in chunks {
         if chunk.start_line == 0 || chunk.end_line < chunk.start_line || chunk.target.is_empty() {
-            return Err(invalid_patch("invalid line range or empty TargetContent"));
+            return Err(invalid_patch("invalid line range or empty target"));
         }
         boundaries.insert(chunk.start_line - 1, None);
         boundaries.insert(chunk.end_line, None);
@@ -72,7 +55,7 @@ fn apply_replacements(base: &str, chunks: &[Replacement], limit: usize) -> Bridg
         while line < boundary {
             offset += lines
                 .next()
-                .ok_or_else(|| write_conflict("edit range is outside TargetFile"))?
+                .ok_or_else(|| write_conflict("edit range is outside target file"))?
                 .len();
             line += 1;
         }
@@ -86,11 +69,11 @@ fn apply_replacements(base: &str, chunks: &[Replacement], limit: usize) -> Bridg
         let mut found = base[start..end].match_indices(&chunk.target);
         let first = found
             .next()
-            .ok_or_else(|| write_conflict("TargetContent was not found in the specified lines"))?;
+            .ok_or_else(|| write_conflict("target was not found in the specified lines"))?;
         for (index, matched) in std::iter::once(first).chain(found) {
             if !chunk.allow_multiple && index != first.0 {
                 return Err(write_conflict(
-                    "TargetContent matches more than once in the specified lines",
+                    "target matches more than once in the specified lines",
                 ));
             }
             if matches.len() == MAX_PATCH_HUNKS {

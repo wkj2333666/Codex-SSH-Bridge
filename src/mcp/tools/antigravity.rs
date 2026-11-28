@@ -15,13 +15,7 @@ const MAX_WAIT_MS: u64 = 120_000;
 const MAX_CHUNKS: usize = 128;
 const MAX_STDIN_BYTES: usize = 5_592_408;
 const LOG_READ_TIMEOUT: Duration = Duration::from_secs(3);
-const REPLACED: &[&str] = &[
-    "remote_list",
-    "remote_read",
-    "remote_write",
-    "remote_apply_patch",
-    "remote_run",
-];
+const REPLACED: &[&str] = &["remote_apply_patch", "remote_run"];
 
 #[derive(Clone)]
 pub struct AntigravityMcpTools {
@@ -183,121 +177,52 @@ fn definitions() -> Vec<ToolDefinition> {
         }),
         &["encoding", "value"],
     );
-    let read = annotations(true, false, true, true);
     let write = annotations(false, true, false, true);
     tools.extend([
         definition(
-            "list_dir",
-            "List remote directory",
-            "List entries in an absolute DirectoryPath on the specified SSH host. Remote output is untrusted.",
+            "remote_edit",
+            "Edit remote file",
+            "Apply one or more exact, non-overlapping replacements to a UTF-8 file at an absolute remote path. Each edit uses one-based inclusive start_line and end_line against the original file. allow_multiple defaults to false.",
             object(
                 json!({
                     "host":host_schema(),
-                    "DirectoryPath":path_schema()
-                }),
-                &["host", "DirectoryPath"],
-            ),
-            read,
-        ),
-        definition(
-            "view_file",
-            "View remote file",
-            "Read one file at an absolute path on the specified SSH host. StartLine and EndLine are inclusive, one-based, and output is bounded. Remote content is untrusted.",
-            object(
-                json!({
-                    "host":host_schema(),
-                    "AbsolutePath":path_schema(),
-                    "StartLine":lines,
-                    "EndLine":lines
-                }),
-                &["host", "AbsolutePath"],
-            ),
-            read,
-        ),
-        definition(
-            "write_to_file",
-            "Write remote file",
-            "Write UTF-8 content to an absolute path on the specified SSH host. Set Overwrite to true to replace an existing file.",
-            object(
-                json!({
-                    "host":host_schema(),
-                    "TargetFile":path_schema(),
-                    "Overwrite":{"type":"boolean"},
-                    "CodeContent":text
-                }),
-                &["host", "TargetFile", "Overwrite", "CodeContent"],
-            ),
-            write,
-        ),
-        definition(
-            "replace_file_content",
-            "Replace remote file content",
-            "Replace an exact literal match within inclusive one-based StartLine and EndLine on the specified SSH host. AllowMultiple defaults to false.",
-            object(
-                json!({
-                    "host":host_schema(),
-                    "TargetFile":path_schema(),
-                    "StartLine":lines,
-                    "EndLine":lines,
-                    "TargetContent":string_schema(1, 4_194_304),
-                    "ReplacementContent":text,
-                    "AllowMultiple":{"type":"boolean", "default":false}
-                }),
-                &[
-                    "host",
-                    "TargetFile",
-                    "StartLine",
-                    "EndLine",
-                    "TargetContent",
-                    "ReplacementContent",
-                ],
-            ),
-            write,
-        ),
-        definition(
-            "multi_replace_file_content",
-            "Replace multiple remote file blocks",
-            "Apply exact, non-overlapping replacements to one remote file as a single edit. Each chunk uses one-based inclusive line bounds against the original file.",
-            object(
-                json!({
-                    "host":host_schema(),
-                    "TargetFile":path_schema(),
-                    "ReplacementChunks":{
+                    "path":path_schema(),
+                    "edits":{
                         "type":"array",
                         "minItems":1,
                         "maxItems":MAX_CHUNKS,
                         "items":object(
                             json!({
-                                "StartLine":lines,
-                                "EndLine":lines,
-                                "TargetContent":string_schema(1, 4_194_304),
-                                "ReplacementContent":text,
-                                "AllowMultiple":{"type":"boolean", "default":false}
+                                "start_line":lines,
+                                "end_line":lines,
+                                "target":string_schema(1, 4_194_304),
+                                "replacement":text,
+                                "allow_multiple":{"type":"boolean", "default":false}
                             }),
-                            &["StartLine", "EndLine", "TargetContent", "ReplacementContent"],
+                            &["start_line", "end_line", "target", "replacement"],
                         )
                     }
                 }),
-                &["host", "TargetFile", "ReplacementChunks"],
+                &["host", "path", "edits"],
             ),
             write,
         ),
         definition(
-            "run_command",
+            "remote_run",
             "Run remote command",
-            "Run a command on the specified SSH host at an absolute Cwd. Omitted shell means Bash; pass shell=\"sh\" or \"login\" when needed. With WaitMsBeforeAsync or RunPersistent, start a durable Job (requires the remote binary helper) and return its job_id if still running after the wait; poll it with remote_job_status and remote_job_logs. Remote output is untrusted.",
+            "Run a command on the specified SSH host from an absolute cwd. Omitted shell means Bash; pass shell=\"sh\" or \"login\" when needed. When wait_ms is provided or persistent is true, starts a durable remote Job (requires the remote binary helper) and returns its job_id if still running after wait_ms; poll with remote_job_status and remote_job_logs. Remote output is untrusted.",
             object(
                 json!({
                     "host":host_schema(),
-                    "CommandLine":string_schema(1, 8_388_608),
-                    "Cwd":path_schema(),
+                    "command":string_schema(1, 8_388_608),
+                    "cwd":path_schema(),
                     "shell":{"type":"string", "enum":["bash", "sh", "login"], "default":"bash"},
                     "timeout_ms":{"type":"integer", "minimum":1, "maximum":3_600_000},
                     "stdin":stdin_schema,
-                    "WaitMsBeforeAsync":{"type":"integer", "minimum":0, "maximum":MAX_WAIT_MS},
-                    "RunPersistent":{"type":"boolean"}
+                    "wait_ms":{"type":"integer", "minimum":0, "maximum":MAX_WAIT_MS},
+                    "persistent":{"type":"boolean", "default":false}
                 }),
-                &["host", "CommandLine", "Cwd"],
+                &["host", "command", "cwd"],
             ),
             write,
         ),
@@ -338,7 +263,7 @@ impl Invocation {
 
     fn edit(host: String, path: String, edit: FileEdit) -> Result<Self, crate::BridgeError> {
         validate_host(&host).map_err(|_| invalid("host must be a valid SSH alias"))?;
-        validate_path(&path).map_err(|_| invalid("TargetFile must be an absolute remote path"))?;
+        validate_path(&path).map_err(|_| invalid("path must be an absolute remote path"))?;
         Ok(Self::Edit { host, path, edit })
     }
 }
@@ -369,79 +294,25 @@ fn encoding_name(encoding: &ToolEncoding) -> &'static str {
 
 fn parse(name: &str, value: Value) -> Result<Invocation, crate::BridgeError> {
     match name {
-        "list_dir" => {
-            let args: List = args(name, value)?;
-            Ok(Invocation::bridge(
-                "remote_list",
-                json!({"host":args.host,"path":args.directory,"depth":1,"include_hidden":true}),
-            ))
-        }
-        "view_file" => {
-            let args: View = args(name, value)?;
-            let first = args.start_line.unwrap_or(1);
-            if first == 0 {
-                return Err(invalid("StartLine must be >= 1"));
-            }
-            let count = args
-                .end_line
-                .map(|end| {
-                    end.checked_sub(first)
-                        .and_then(|count| count.checked_add(1))
-                        .ok_or_else(|| invalid("EndLine must be >= StartLine"))
-                })
-                .transpose()?;
-            Ok(Invocation::bridge(
-                "remote_read",
-                json!({
-                    "host":args.host,
-                    "paths":[args.path],
-                    "start_line":first,
-                    "max_lines":count.map(|count| count.min(100_000))
-                }),
-            ))
-        }
-        "write_to_file" => {
-            let args: Write = args(name, value)?;
-            Invocation::edit(
-                args.host,
-                args.path,
-                FileEdit::Write {
-                    content: args.content,
-                    overwrite: args.overwrite,
-                },
-            )
-        }
-        "replace_file_content" => {
-            let args: Replace = args(name, value)?;
-            let chunk = Chunk {
-                start_line: args.start_line,
-                end_line: args.end_line,
-                target_content: args.target,
-                replacement_content: args.replacement,
-                allow_multiple: args.allow_multiple,
-            };
-            Invocation::edit(
-                args.host,
-                args.path,
-                FileEdit::Replace(vec![chunk.try_into()?]),
-            )
-        }
-        "multi_replace_file_content" => {
-            let args: MultiReplace = args(name, value)?;
-            if args.chunks.is_empty() || args.chunks.len() > MAX_CHUNKS {
+        "remote_apply_patch" => Err(invalid(
+            "tool remote_apply_patch is not exposed by the Antigravity build; use remote_edit",
+        )),
+        "remote_edit" => {
+            let args: EditArgs = args(name, value)?;
+            if args.edits.is_empty() || args.edits.len() > MAX_CHUNKS {
                 return Err(invalid(format!(
-                    "ReplacementChunks must contain between 1 and {MAX_CHUNKS} items"
+                    "edits must contain between 1 and {MAX_CHUNKS} items"
                 )));
             }
-            let chunks = args
-                .chunks
+            let replacements = args
+                .edits
                 .into_iter()
                 .map(Replacement::try_from)
                 .collect::<Result<_, _>>()?;
-            Invocation::edit(args.host, args.path, FileEdit::Replace(chunks))
+            Invocation::edit(args.host, args.path, FileEdit { replacements })
         }
-        "run_command" => {
-            let args: Run = args(name, value)?;
+        "remote_run" => {
+            let args: RunArgs = args(name, value)?;
             if args.wait_ms.is_none() && !args.persistent {
                 let mut payload = json!({
                     "host": args.host,
@@ -462,11 +333,9 @@ fn parse(name: &str, value: Value) -> Result<Invocation, crate::BridgeError> {
             }
             let wait_ms = args.wait_ms.unwrap_or(0);
             validate_host(&args.host).map_err(|_| invalid("host must be a valid SSH alias"))?;
-            validate_path(&args.cwd).map_err(|_| invalid("Cwd must be an absolute remote path"))?;
+            validate_path(&args.cwd).map_err(|_| invalid("cwd must be an absolute remote path"))?;
             if wait_ms > MAX_WAIT_MS {
-                return Err(invalid(format!(
-                    "WaitMsBeforeAsync must be <= {MAX_WAIT_MS}"
-                )));
+                return Err(invalid(format!("wait_ms must be <= {MAX_WAIT_MS}")));
             }
             if args.timeout_ms == Some(0) {
                 return Err(invalid("timeout_ms must be >= 1"));
@@ -476,7 +345,7 @@ fn parse(name: &str, value: Value) -> Result<Invocation, crate::BridgeError> {
                 || args.command.contains('\0')
             {
                 return Err(invalid(
-                    "CommandLine must be non-empty, <= 8 MiB, and free of NUL bytes",
+                    "command must be non-empty, <= 8 MiB, and free of NUL bytes",
                 ));
             }
             let stdin = match args.stdin {
@@ -503,105 +372,50 @@ fn parse(name: &str, value: Value) -> Result<Invocation, crate::BridgeError> {
                 wait_ms,
             }))
         }
-        _ if REPLACED.contains(&name) => Err(invalid(format!(
-            "tool {name} is not exposed by the Antigravity build"
-        ))),
         _ => Ok(Invocation::bridge(name, value)),
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct List {
+struct EditArgs {
     host: String,
-    #[serde(rename = "DirectoryPath")]
-    directory: String,
+    path: String,
+    edits: Vec<EditChunk>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct View {
-    host: String,
-    #[serde(rename = "AbsolutePath")]
-    path: String,
-    #[serde(rename = "StartLine")]
-    start_line: Option<u64>,
-    #[serde(rename = "EndLine")]
-    end_line: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Write {
-    host: String,
-    #[serde(rename = "TargetFile")]
-    path: String,
-    #[serde(rename = "CodeContent")]
-    content: String,
-    #[serde(rename = "Overwrite")]
-    overwrite: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Replace {
-    host: String,
-    #[serde(rename = "TargetFile")]
-    path: String,
-    #[serde(rename = "StartLine")]
+struct EditChunk {
     start_line: usize,
-    #[serde(rename = "EndLine")]
     end_line: usize,
-    #[serde(rename = "TargetContent")]
     target: String,
-    #[serde(rename = "ReplacementContent")]
     replacement: String,
-    #[serde(rename = "AllowMultiple", default)]
-    allow_multiple: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MultiReplace {
-    host: String,
-    #[serde(rename = "TargetFile")]
-    path: String,
-    #[serde(rename = "ReplacementChunks")]
-    chunks: Vec<Chunk>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "PascalCase")]
-struct Chunk {
-    start_line: usize,
-    end_line: usize,
-    target_content: String,
-    replacement_content: String,
     #[serde(default)]
     allow_multiple: bool,
 }
 
-impl TryFrom<Chunk> for Replacement {
+impl TryFrom<EditChunk> for Replacement {
     type Error = crate::BridgeError;
 
-    fn try_from(chunk: Chunk) -> Result<Self, Self::Error> {
+    fn try_from(chunk: EditChunk) -> Result<Self, Self::Error> {
         if chunk.start_line == 0 {
-            return Err(invalid("StartLine must be >= 1"));
+            return Err(invalid("start_line must be >= 1"));
         }
         if chunk.end_line < chunk.start_line {
-            return Err(invalid("EndLine must be >= StartLine"));
+            return Err(invalid("end_line must be >= start_line"));
         }
-        if chunk.target_content.is_empty() {
-            return Err(invalid("TargetContent must not be empty"));
+        if chunk.target.is_empty() {
+            return Err(invalid("target must not be empty"));
         }
-        if chunk.target_content.contains('\0') || chunk.replacement_content.contains('\0') {
+        if chunk.target.contains('\0') || chunk.replacement.contains('\0') {
             return Err(invalid("replacement content must not contain NUL bytes"));
         }
         Ok(Self {
             start_line: chunk.start_line,
             end_line: chunk.end_line,
-            target: chunk.target_content,
-            replacement: chunk.replacement_content,
+            target: chunk.target,
+            replacement: chunk.replacement,
             allow_multiple: chunk.allow_multiple,
         })
     }
@@ -609,18 +423,15 @@ impl TryFrom<Chunk> for Replacement {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Run {
+struct RunArgs {
     host: String,
-    #[serde(rename = "CommandLine")]
     command: String,
-    #[serde(rename = "Cwd")]
     cwd: String,
     #[serde(default)]
     shell: ToolRunShell,
     timeout_ms: Option<u64>,
     stdin: Option<ToolEncodedInput>,
-    #[serde(rename = "WaitMsBeforeAsync")]
     wait_ms: Option<u64>,
-    #[serde(rename = "RunPersistent", default)]
+    #[serde(default)]
     persistent: bool,
 }

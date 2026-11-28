@@ -401,9 +401,9 @@ fn task8_binary_lifecycle_smoke_exposes_exact_surface_without_leaks() {
     );
     #[cfg(feature = "antigravity")]
     {
-        assert!(names.contains(&"run_command"));
-        assert!(names.contains(&"view_file"));
-        assert!(!names.contains(&"remote_run"));
+        assert!(names.contains(&"remote_run"));
+        assert!(names.contains(&"remote_read"));
+        assert!(names.contains(&"remote_edit"));
         assert!(!names.contains(&"remote_apply_patch"));
     }
     assert_eq!(lines[2]["result"]["isError"], Value::Null);
