@@ -391,6 +391,7 @@ fn task8_binary_lifecycle_smoke_exposes_exact_surface_without_leaks() {
         .iter()
         .map(|definition| definition["name"].as_str().unwrap())
         .collect::<Vec<_>>();
+    #[cfg(not(feature = "antigravity"))]
     assert_eq!(
         names,
         tool_definitions()
@@ -398,6 +399,13 @@ fn task8_binary_lifecycle_smoke_exposes_exact_surface_without_leaks() {
             .map(|definition| definition.name.as_str())
             .collect::<Vec<_>>()
     );
+    #[cfg(feature = "antigravity")]
+    {
+        assert!(names.contains(&"remote_run"));
+        assert!(names.contains(&"remote_read"));
+        assert!(names.contains(&"remote_edit"));
+        assert!(!names.contains(&"remote_apply_patch"));
+    }
     assert_eq!(lines[2]["result"]["isError"], Value::Null);
     assert_eq!(
         lines[2]["result"]["structuredContent"],
@@ -862,7 +870,9 @@ fn task8_binary_bootstrap_preserves_exact_limits_and_ownership_chain() {
         "Arc::new(loaded.config)",
         "SshRunner::new(Arc::clone(&config), runtime, output_store)",
         "RemoteBridge::new(runner)",
-        "RemoteMcpTools::new(bridge)",
+        "RemoteMcpTools as BridgeTools",
+        "AntigravityMcpTools as BridgeTools",
+        "BridgeTools::new(bridge)",
         "McpServer::new(tools, max_frame_bytes)",
     ] {
         assert!(

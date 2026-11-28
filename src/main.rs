@@ -3,7 +3,10 @@ use std::sync::Arc;
 use codex_ssh_bridge::cli;
 use codex_ssh_bridge::config::Config;
 use codex_ssh_bridge::mcp::McpServer;
-use codex_ssh_bridge::mcp::tools::RemoteMcpTools;
+#[cfg(feature = "antigravity")]
+use codex_ssh_bridge::mcp::tools::AntigravityMcpTools as BridgeTools;
+#[cfg(not(feature = "antigravity"))]
+use codex_ssh_bridge::mcp::tools::RemoteMcpTools as BridgeTools;
 use codex_ssh_bridge::output::OutputStore;
 use codex_ssh_bridge::remote::RemoteBridge;
 use codex_ssh_bridge::ssh::{RuntimePaths, SshRunner};
@@ -21,6 +24,16 @@ async fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    #[cfg(feature = "antigravity")]
+    if matches!(
+        arguments.first().and_then(|arg| arg.to_str()),
+        Some("install" | "uninstall")
+    ) {
+        eprintln!(
+            "Configure the Antigravity build through mcp_config.json or the SSH Bridge plugin."
+        );
+        std::process::exit(2);
     }
     if arguments.is_empty()
         || arguments[0] == std::ffi::OsStr::new("mcp")
@@ -57,7 +70,7 @@ async fn run_mcp() -> BridgeResult<()> {
     )?);
     let runner = Arc::new(SshRunner::new(Arc::clone(&config), runtime, output_store)?);
     let bridge = Arc::new(RemoteBridge::new(runner));
-    let tools = Arc::new(RemoteMcpTools::new(bridge));
+    let tools = Arc::new(BridgeTools::new(bridge));
     let server = McpServer::new(tools, max_frame_bytes)?;
     server.serve(tokio::io::stdin(), tokio::io::stdout()).await
 }

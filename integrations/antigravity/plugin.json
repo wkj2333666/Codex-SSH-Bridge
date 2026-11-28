@@ -1,0 +1,16 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "ssh-bridge",
+  "displayName": "SSH Bridge",
+  "version": "1.2.0",
+  "description": "Use SSH aliases to read and edit remote files, run commands, manage jobs, and forward loopback ports from Antigravity.",
+  "author": { "name": "Codex SSH Bridge contributors" },
+  "repository": "https://github.com/wkj2333666/Codex-SSH-Bridge",
+  "license": "MIT",
+  "keywords": ["ssh", "remote-development", "mcp"],
+  "suggestedPrompts": [
+    "List the SSH aliases available to this agent.",
+    "Inspect a remote project directory and run its focused tests over SSH.",
+    "Forward a remote loopback service port locally and verify it is reachable."
+  ]
+}

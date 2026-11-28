@@ -1,0 +1,55 @@
+name: Antigravity plugin
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - integrations/antigravity/**
+      - .github/workflows/antigravity.yml
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    name: Validate and package Antigravity plugin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Download pinned Antigravity CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/agy.tar.gz"
+          url='https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.19-4821414830800896/linux-x64/cli_linux_x64.tar.gz'
+          sha512='8160da6ceef2b7b62bb4a630b54b3fb4ee5283377509230736880c4ba4815e848a25cf346954a98134b647eb2f5d34e0364e77fbf74367ffd7dc29c525ddd82d'
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 "$url" -o "$archive"
+          printf '%s  %s\n' "$sha512" "$archive" | sha512sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" antigravity
+          install -m 0755 "$RUNNER_TEMP/antigravity" "$RUNNER_TEMP/agy"
+          "$RUNNER_TEMP/agy" --version
+
+      - name: Validate and install the packaged configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_dir="$RUNNER_TEMP/antigravity-plugin"
+          cp -a integrations/antigravity "$source_dir"
+          cp LICENSE "$source_dir/"
+          archive="$RUNNER_TEMP/codex-ssh-bridge-antigravity.zip"
+          (cd "$source_dir" && zip -qr "$archive" .)
+          "$RUNNER_TEMP/agy" plugin validate --strict "$archive"
+          installed_source="$RUNNER_TEMP/antigravity-install-source"
+          unzip -q "$archive" -d "$installed_source"
+          "$RUNNER_TEMP/agy" plugin install "$installed_source"
+          "$RUNNER_TEMP/agy" plugin list --json | jq -e '.. | objects | select(.name? == "ssh-bridge")' >/dev/null
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: codex-ssh-bridge-antigravity
+          path: ${{ runner.temp }}/codex-ssh-bridge-antigravity.zip
+          if-no-files-found: error

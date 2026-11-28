@@ -18,6 +18,11 @@ use super::{
     ToolService,
 };
 
+#[cfg(feature = "antigravity")]
+mod antigravity;
+#[cfg(feature = "antigravity")]
+pub use antigravity::AntigravityMcpTools;
+
 #[derive(Clone)]
 pub struct RemoteMcpTools {
     bridge: Arc<RemoteBridge>,

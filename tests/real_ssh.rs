@@ -463,6 +463,8 @@ async fn real_localhost_sshd_covers_transport_shell_files_mutation_and_cancellat
             .expect("required real SSH Job integration needs the helper fixture");
     }
     let (runtime_base, runtime, runner, bridge) = fixture.bridge().expect("build real SSH bridge");
+    #[cfg(feature = "antigravity")]
+    let bridge = Arc::new(bridge);
     let root = config_path(&fixture.root).unwrap().to_owned();
     let seed_path = format!("{root}/seed.txt");
     let generated_path = format!("{root}/generated.txt");
@@ -840,6 +842,10 @@ async fn real_localhost_sshd_covers_transport_shell_files_mutation_and_cancellat
         None
     };
 
+    #[cfg(feature = "antigravity")]
+    if helper_fixture.is_some() {
+        verify_antigravity_tools(Arc::clone(&bridge), &root).await;
+    }
     verify_port_forward_lifecycle(&bridge).await;
     drop(bridge);
     drop(runner);
@@ -945,6 +951,99 @@ async fn real_localhost_sshd_covers_transport_shell_files_mutation_and_cancellat
     }
     fixture.shutdown().expect("stop isolated sshd");
     assert!(!same_process_exists(cancelled_remote_pid));
+}
+
+#[cfg(feature = "antigravity")]
+async fn verify_antigravity_tools(bridge: Arc<RemoteBridge>, root: &str) {
+    use codex_ssh_bridge::mcp::tools::AntigravityMcpTools;
+    use codex_ssh_bridge::mcp::{ToolCallContext, ToolService, WireBudget};
+    use serde_json::json;
+
+    let tools = AntigravityMcpTools::new(bridge);
+    let call = |name: &str, arguments| {
+        tools.call(
+            name.to_owned(),
+            arguments,
+            ToolCallContext {
+                cancel: CancellationToken::new(),
+                wire_budget: WireBudget {
+                    result_bytes: 1_048_576,
+                    compact_fallback_bytes: 16_384,
+                },
+            },
+        )
+    };
+    let path = format!("{root}/antigravity.txt");
+    let created = call(
+        "remote_write",
+        json!({
+            "host":BASH_HOST,"path":path,"content":"old\nkeep\nold\n","encoding":"utf8","mode":{"kind":"create"}
+        }),
+    )
+    .await;
+    assert!(!created.is_error, "{created:?}");
+    let edited = call(
+        "remote_edit",
+        json!({
+            "host":BASH_HOST,"path":path,
+            "edits":[
+                {"start_line":1,"end_line":1,"target":"old","replacement":"first"},
+                {"start_line":3,"end_line":3,"target":"old","replacement":"last"}
+            ]
+        }),
+    )
+    .await;
+    assert!(!edited.is_error, "{edited:?}");
+    let edited = call(
+        "remote_edit",
+        json!({
+            "host":BASH_HOST,"path":path,
+            "edits":[
+                {"start_line":2,"end_line":2,"target":"keep","replacement":"second"}
+            ]
+        }),
+    )
+    .await;
+    assert!(!edited.is_error, "{edited:?}");
+    let viewed = call(
+        "remote_read",
+        json!({"host":BASH_HOST,"paths":[path],"start_line":2,"max_lines":1}),
+    )
+    .await;
+    assert!(!viewed.is_error, "{viewed:?}");
+    assert!(
+        viewed.structured_content["output"]
+            .as_str()
+            .unwrap()
+            .contains("second")
+    );
+
+    let read_on_disk = call(
+        "remote_run",
+        json!({"host":BASH_HOST,"cwd":root,"command":"cat antigravity.txt","shell":"sh"}),
+    )
+    .await;
+    assert!(!read_on_disk.is_error, "{read_on_disk:?}");
+    assert!(
+        read_on_disk.structured_content["output"]
+            .as_str()
+            .unwrap()
+            .contains("first\nsecond\nlast")
+    );
+
+    let started = call(
+        "remote_run",
+        json!({"host":BASH_HOST,"cwd":root,"command":"sleep 20","wait_ms":0}),
+    )
+    .await;
+    assert!(!started.is_error, "{started:?}");
+    let started = started.structured_content;
+    assert_eq!(started["state"], "running");
+    let id = &started["job_id"];
+    let cancelled = call("remote_job_cancel", json!({"host":BASH_HOST,"job_id":id})).await;
+    assert!(!cancelled.is_error, "{cancelled:?}");
+    let deleted = call("remote_job_delete", json!({"host":BASH_HOST,"job_id":id})).await;
+    assert!(!deleted.is_error, "{deleted:?}");
 }
 
 fn install_helper_fixture() -> Option<PathBuf> {
