@@ -22,6 +22,10 @@ use super::{
 mod antigravity;
 #[cfg(feature = "antigravity")]
 pub use antigravity::AntigravityMcpTools;
+#[cfg(feature = "claude-code")]
+mod claude_code;
+#[cfg(feature = "claude-code")]
+pub use claude_code::ClaudeCodeMcpTools;
 
 #[derive(Clone)]
 pub struct RemoteMcpTools {
