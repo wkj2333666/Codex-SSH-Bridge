@@ -109,6 +109,15 @@ jobs:
           cross +"$RUST_TOOLCHAIN" build --release --locked --target "$TARGET" --bin codex-ssh-bridge --features antigravity
           install -m 0755 "target/$TARGET/release/codex-ssh-bridge" "dist/$TARGET/codex-ssh-bridge-antigravity"
 
+      - name: Cross-build Claude Code release binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cross +"$RUST_TOOLCHAIN" build --release --locked --target "$TARGET" --bin codex-ssh-bridge --features claude-code
+          install -m 0755 "target/$TARGET/release/codex-ssh-bridge" "dist/$TARGET/codex-ssh-bridge-claude-code"
+
       - name: Upload bridge build artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -276,6 +285,19 @@ jobs:
           if [[ "$BINARY" == *.exe ]]; then antigravity_binary+=.exe; fi
           cp "target/$TARGET/release/$BINARY" "dist/$TARGET/$antigravity_binary"
 
+      - name: Build and stage native Claude Code release binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_TOOLCHAIN" build --release --locked --target "$TARGET" --bin codex-ssh-bridge --features claude-code
+          "target/$TARGET/release/$BINARY" --help
+          claude_code_binary=codex-ssh-bridge-claude-code
+          if [[ "$BINARY" == *.exe ]]; then claude_code_binary+=.exe; fi
+          cp "target/$TARGET/release/$BINARY" "dist/$TARGET/$claude_code_binary"
+
       - name: Upload native bridge build artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -428,6 +450,30 @@ jobs:
               (cd dist && sha256sum "$name.zip" > "$name.zip.sha256")
             else
               install -m 0755 "staging/main-$target/codex-ssh-bridge-antigravity" "$root/bin/codex-ssh-bridge-antigravity"
+              tar -C dist -czf "dist/$name.tar.gz" "$name"
+              (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+            fi
+          done
+
+          for codex_root in dist/codex-ssh-bridge-"$version"-*/; do
+            target=${codex_root%/}
+            target=${target#dist/codex-ssh-bridge-"$version"-}
+            name="codex-ssh-bridge-claude-code-${version}-${target}"
+            root="dist/$name"
+            mkdir -p "$root/bin"
+            cp -a integrations/claude-code/. "$root/"
+            test -f "$root/.claude-plugin/plugin.json"
+            test -f "$root/.mcp.json"
+            cp -a "$codex_root/remote-helpers" "$codex_root/docs" LICENSE config.example.toml "$root/"
+            if [[ "$target" == *windows* ]]; then
+              cp "staging/main-$target/codex-ssh-bridge-claude-code.exe" "$root/bin/"
+              jq '.mcpServers["ssh-bridge"].command = "${CLAUDE_PLUGIN_ROOT}/bin/codex-ssh-bridge-claude-code.exe"' \
+                "$root/.mcp.json" > "$root/.mcp.json.tmp"
+              mv "$root/.mcp.json.tmp" "$root/.mcp.json"
+              (cd dist && zip -qr "$name.zip" "$name")
+              (cd dist && sha256sum "$name.zip" > "$name.zip.sha256")
+            else
+              install -m 0755 "staging/main-$target/codex-ssh-bridge-claude-code" "$root/bin/codex-ssh-bridge-claude-code"
               tar -C dist -czf "dist/$name.tar.gz" "$name"
               (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
             fi
