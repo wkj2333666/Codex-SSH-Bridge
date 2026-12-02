@@ -105,10 +105,15 @@ fn package_versions_are_coordinated() {
     let plugin_version = plugin["version"]
         .as_str()
         .expect("plugin version must be a string");
+    let claude_code_plugin = read_json("integrations/claude-code/.claude-plugin/plugin.json");
+    let claude_code_plugin_version = claude_code_plugin["version"]
+        .as_str()
+        .expect("Claude Code plugin version must be a string");
 
     assert_eq!(cargo_version, "1.3.0");
     assert_eq!(lock_version, cargo_version);
     assert_eq!(plugin_version, cargo_version);
+    assert_eq!(claude_code_plugin_version, cargo_version);
 }
 
 #[test]

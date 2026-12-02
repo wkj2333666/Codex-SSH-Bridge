@@ -391,7 +391,7 @@ fn task8_binary_lifecycle_smoke_exposes_exact_surface_without_leaks() {
         .iter()
         .map(|definition| definition["name"].as_str().unwrap())
         .collect::<Vec<_>>();
-    #[cfg(not(feature = "antigravity"))]
+    #[cfg(not(any(feature = "antigravity", feature = "claude-code")))]
     assert_eq!(
         names,
         tool_definitions()
@@ -399,7 +399,7 @@ fn task8_binary_lifecycle_smoke_exposes_exact_surface_without_leaks() {
             .map(|definition| definition.name.as_str())
             .collect::<Vec<_>>()
     );
-    #[cfg(feature = "antigravity")]
+    #[cfg(any(feature = "antigravity", feature = "claude-code"))]
     {
         assert!(names.contains(&"remote_run"));
         assert!(names.contains(&"remote_read"));
