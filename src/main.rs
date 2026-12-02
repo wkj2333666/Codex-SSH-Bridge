@@ -3,14 +3,21 @@ use std::sync::Arc;
 use codex_ssh_bridge::cli;
 use codex_ssh_bridge::config::Config;
 use codex_ssh_bridge::mcp::McpServer;
-#[cfg(feature = "antigravity")]
+#[cfg(all(feature = "antigravity", not(feature = "claude-code")))]
 use codex_ssh_bridge::mcp::tools::AntigravityMcpTools as BridgeTools;
-#[cfg(not(feature = "antigravity"))]
+#[cfg(feature = "claude-code")]
+use codex_ssh_bridge::mcp::tools::ClaudeCodeMcpTools as BridgeTools;
+#[cfg(not(any(feature = "antigravity", feature = "claude-code")))]
 use codex_ssh_bridge::mcp::tools::RemoteMcpTools as BridgeTools;
 use codex_ssh_bridge::output::OutputStore;
 use codex_ssh_bridge::remote::RemoteBridge;
 use codex_ssh_bridge::ssh::{RuntimePaths, SshRunner};
 use codex_ssh_bridge::{BridgeResult, ErrorCode};
+
+#[cfg(all(feature = "antigravity", feature = "claude-code"))]
+compile_error!(
+    "features `antigravity` and `claude-code` are mutually exclusive for the bridge binary"
+);
 
 const USAGE: &str = "usage: codex-ssh-bridge mcp";
 const FATAL_PREFIX: &str = "codex-ssh-bridge fatal: ";
@@ -32,6 +39,16 @@ async fn main() {
     ) {
         eprintln!(
             "Configure the Antigravity build through mcp_config.json or the SSH Bridge plugin."
+        );
+        std::process::exit(2);
+    }
+    #[cfg(feature = "claude-code")]
+    if matches!(
+        arguments.first().and_then(|arg| arg.to_str()),
+        Some("install" | "uninstall")
+    ) {
+        eprintln!(
+            "Configure the Claude Code build through claude --plugin-dir, claude mcp add, or .mcp.json."
         );
         std::process::exit(2);
     }

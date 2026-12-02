@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ssh-bridge": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/codex-ssh-bridge-claude-code",
+      "args": ["mcp"]
+    }
+  }
+}

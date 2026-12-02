@@ -58,6 +58,13 @@ jobs:
           cargo +"$RUST_TOOLCHAIN" build --release --locked --target ${{ matrix.target }} --bin codex-ssh-bridge --features antigravity
           target/${{ matrix.target }}/release/${{ matrix.binary }} --help
 
+      - name: Build and smoke-test native Claude Code release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_TOOLCHAIN" build --release --locked --target ${{ matrix.target }} --bin codex-ssh-bridge --features claude-code
+          target/${{ matrix.target }}/release/${{ matrix.binary }} --help
+
   quality:
     name: Rust quality and tests
     # Keep the validated GNU-utility baseline stable as ubuntu-latest migrates.
@@ -112,7 +119,10 @@ jobs:
         run: cargo +"$RUST_TOOLCHAIN" fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo +"$RUST_TOOLCHAIN" clippy --all-targets --all-features --locked -- -D warnings
+        run: |
+          cargo +"$RUST_TOOLCHAIN" clippy --all-targets --features profile --locked -- -D warnings
+          cargo +"$RUST_TOOLCHAIN" clippy --all-targets --features profile,antigravity --locked -- -D warnings
+          cargo +"$RUST_TOOLCHAIN" clippy --all-targets --features profile,claude-code --locked -- -D warnings
 
       - name: Run tests
         env:
@@ -126,6 +136,11 @@ jobs:
           RUST_TEST_THREADS: "1"
         run: cargo +"$RUST_TOOLCHAIN" test --features antigravity --locked --lib --test antigravity_mcp
 
+      - name: Test Claude Code build
+        env:
+          RUST_TEST_THREADS: "1"
+        run: cargo +"$RUST_TOOLCHAIN" test --features claude-code --locked --lib --test claude_code_mcp
+
       - name: Validate source package metadata
         shell: bash
         run: |
@@ -136,8 +151,10 @@ jobs:
           cargo_version="$(cargo +"$RUST_TOOLCHAIN" metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
           plugin_version="$(jq -r '.version' .codex-plugin/plugin.json)"
           antigravity_plugin_version="$(jq -r '.version' integrations/antigravity/plugin.json)"
+          claude_code_plugin_version="$(jq -r '.version' integrations/claude-code/.claude-plugin/plugin.json)"
           test "$cargo_version" = "$plugin_version"
           test "$cargo_version" = "$antigravity_plugin_version"
+          test "$cargo_version" = "$claude_code_plugin_version"
           jq -e '.mcpServers == null' .codex-plugin/plugin.json >/dev/null
           jq -e '.mcpServers["ssh-bridge"].args == ["mcp"]' .mcp.json.example >/dev/null
 
@@ -267,6 +284,10 @@ jobs:
             real_localhost_sshd_covers_transport_shell_files_mutation_and_cancellation \
             -- --nocapture
           cargo +"$RUST_TOOLCHAIN" test --release --features profile,antigravity --locked \
+            --test real_ssh \
+            real_localhost_sshd_covers_transport_shell_files_mutation_and_cancellation \
+            -- --nocapture
+          cargo +"$RUST_TOOLCHAIN" test --release --features profile,claude-code --locked \
             --test real_ssh \
             real_localhost_sshd_covers_transport_shell_files_mutation_and_cancellation \
             -- --nocapture

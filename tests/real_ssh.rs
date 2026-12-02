@@ -463,7 +463,7 @@ async fn real_localhost_sshd_covers_transport_shell_files_mutation_and_cancellat
             .expect("required real SSH Job integration needs the helper fixture");
     }
     let (runtime_base, runtime, runner, bridge) = fixture.bridge().expect("build real SSH bridge");
-    #[cfg(feature = "antigravity")]
+    #[cfg(any(feature = "antigravity", feature = "claude-code"))]
     let bridge = Arc::new(bridge);
     let root = config_path(&fixture.root).unwrap().to_owned();
     let seed_path = format!("{root}/seed.txt");
@@ -846,6 +846,10 @@ async fn real_localhost_sshd_covers_transport_shell_files_mutation_and_cancellat
     if helper_fixture.is_some() {
         verify_antigravity_tools(Arc::clone(&bridge), &root).await;
     }
+    #[cfg(feature = "claude-code")]
+    if helper_fixture.is_some() {
+        verify_claude_code_tools(Arc::clone(&bridge), &root).await;
+    }
     verify_port_forward_lifecycle(&bridge).await;
     drop(bridge);
     drop(runner);
@@ -1043,6 +1047,111 @@ async fn verify_antigravity_tools(bridge: Arc<RemoteBridge>, root: &str) {
     let cancelled = call("remote_job_cancel", json!({"host":BASH_HOST,"job_id":id})).await;
     assert!(!cancelled.is_error, "{cancelled:?}");
     let deleted = call("remote_job_delete", json!({"host":BASH_HOST,"job_id":id})).await;
+    assert!(!deleted.is_error, "{deleted:?}");
+}
+
+#[cfg(feature = "claude-code")]
+async fn verify_claude_code_tools(bridge: Arc<RemoteBridge>, root: &str) {
+    use codex_ssh_bridge::mcp::tools::ClaudeCodeMcpTools;
+    use codex_ssh_bridge::mcp::{ToolCallContext, ToolService, WireBudget};
+    use serde_json::json;
+
+    let tools = ClaudeCodeMcpTools::new(bridge);
+    let call = |name: &str, arguments| {
+        tools.call(
+            name.to_owned(),
+            arguments,
+            ToolCallContext {
+                cancel: CancellationToken::new(),
+                wire_budget: WireBudget {
+                    result_bytes: 1_048_576,
+                    compact_fallback_bytes: 16_384,
+                },
+            },
+        )
+    };
+    let path = format!("{root}/claude_code.txt");
+    let created = call(
+        "remote_write",
+        json!({
+            "host": BASH_HOST, "path": path, "content": "alpha\nkeep\nalpha\n",
+            "encoding": "utf8", "mode": {"kind": "create"}
+        }),
+    )
+    .await;
+    assert!(!created.is_error, "{created:?}");
+
+    let ambiguous = call(
+        "remote_edit",
+        json!({"host": BASH_HOST, "path": path, "old_string": "alpha", "new_string": "beta"}),
+    )
+    .await;
+    assert!(ambiguous.is_error, "{ambiguous:?}");
+    assert_eq!(
+        ambiguous.structured_content["error"]["code"], "WRITE_CONFLICT",
+        "{ambiguous:?}"
+    );
+
+    let replaced_all = call(
+        "remote_edit",
+        json!({
+            "host": BASH_HOST, "path": path, "old_string": "alpha", "new_string": "beta",
+            "replace_all": true
+        }),
+    )
+    .await;
+    assert!(!replaced_all.is_error, "{replaced_all:?}");
+
+    let replaced_one = call(
+        "remote_edit",
+        json!({"host": BASH_HOST, "path": path, "old_string": "keep", "new_string": "middle"}),
+    )
+    .await;
+    assert!(!replaced_one.is_error, "{replaced_one:?}");
+
+    let viewed = call("remote_read", json!({"host": BASH_HOST, "paths": [path]})).await;
+    assert!(!viewed.is_error, "{viewed:?}");
+    assert!(
+        viewed.structured_content["output"]
+            .as_str()
+            .unwrap()
+            .contains("beta\nmiddle\nbeta"),
+        "{viewed:?}"
+    );
+
+    let read_on_disk = call(
+        "remote_run",
+        json!({"host": BASH_HOST, "cwd": root, "command": "cat claude_code.txt", "shell": "sh"}),
+    )
+    .await;
+    assert!(!read_on_disk.is_error, "{read_on_disk:?}");
+    assert!(
+        read_on_disk.structured_content["output"]
+            .as_str()
+            .unwrap()
+            .contains("beta\nmiddle\nbeta"),
+        "{read_on_disk:?}"
+    );
+
+    let started = call(
+        "remote_run",
+        json!({"host": BASH_HOST, "cwd": root, "command": "sleep 20", "run_in_background": true}),
+    )
+    .await;
+    assert!(!started.is_error, "{started:?}");
+    assert_eq!(started.structured_content["state"], "running");
+    let job_id = started.structured_content["job_id"].as_str().unwrap();
+    let cancelled = call(
+        "remote_job_cancel",
+        json!({"host": BASH_HOST, "job_id": job_id}),
+    )
+    .await;
+    assert!(!cancelled.is_error, "{cancelled:?}");
+    let deleted = call(
+        "remote_job_delete",
+        json!({"host": BASH_HOST, "job_id": job_id}),
+    )
+    .await;
     assert!(!deleted.is_error, "{deleted:?}");
 }
 
