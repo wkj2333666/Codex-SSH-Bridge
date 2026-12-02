@@ -22,6 +22,8 @@ use crate::ssh::{FixedRunRequest, FixedRunResult, HelperMode, SshRunner};
 
 #[cfg(feature = "antigravity")]
 pub(crate) mod antigravity_edit;
+#[cfg(feature = "claude-code")]
+pub(crate) mod claude_edit;
 mod codex_patch;
 mod edit_cache;
 mod edit_sync;
@@ -450,6 +452,17 @@ impl RemoteBridge {
         cancel: CancellationToken,
     ) -> BridgeResult<ApplyPatchResult> {
         patch::apply_file_edit(self, host, path, edit, cancel).await
+    }
+
+    #[cfg(feature = "claude-code")]
+    pub(crate) async fn apply_claude_edit(
+        &self,
+        host: String,
+        path: String,
+        edit: claude_edit::ClaudeFileEdit,
+        cancel: CancellationToken,
+    ) -> BridgeResult<ApplyPatchResult> {
+        patch::apply_claude_edit(self, host, path, edit, cancel).await
     }
 
     #[allow(dead_code, reason = "reserved for the internal Task 6 patch workflow")]

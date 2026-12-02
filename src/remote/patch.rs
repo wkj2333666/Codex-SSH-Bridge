@@ -223,6 +223,11 @@ enum ParsedFilePatch {
         path: String,
         edit: super::antigravity_edit::FileEdit,
     },
+    #[cfg(feature = "claude-code")]
+    ClaudeCode {
+        path: String,
+        edit: super::claude_edit::ClaudeFileEdit,
+    },
 }
 
 fn patch_path(patch: &ParsedFilePatch) -> &str {
@@ -230,6 +235,8 @@ fn patch_path(patch: &ParsedFilePatch) -> &str {
         ParsedFilePatch::Codex(patch) => &patch.path,
         #[cfg(feature = "antigravity")]
         ParsedFilePatch::Antigravity { path, .. } => path,
+        #[cfg(feature = "claude-code")]
+        ParsedFilePatch::ClaudeCode { path, .. } => path,
     }
 }
 
@@ -238,6 +245,8 @@ fn move_path(patch: &ParsedFilePatch) -> Option<&str> {
         ParsedFilePatch::Codex(patch) => patch.move_path.as_deref(),
         #[cfg(feature = "antigravity")]
         ParsedFilePatch::Antigravity { .. } => None,
+        #[cfg(feature = "claude-code")]
+        ParsedFilePatch::ClaudeCode { .. } => None,
     }
 }
 
@@ -647,6 +656,21 @@ pub(super) async fn apply_file_edit(
     apply_parsed_patch(bridge, host, &patches, payload_bytes, maximum_bytes, cancel).await
 }
 
+#[cfg(feature = "claude-code")]
+pub(super) async fn apply_claude_edit(
+    bridge: &RemoteBridge,
+    host: String,
+    path: String,
+    edit: super::claude_edit::ClaudeFileEdit,
+    cancel: CancellationToken,
+) -> BridgeResult<ApplyPatchResult> {
+    validate_absolute_patch_path(&path)?;
+    let payload_bytes = edit.payload_bytes();
+    let maximum_bytes = patch_limit(bridge, &host, payload_bytes)?;
+    let patches = [ParsedFilePatch::ClaudeCode { path, edit }];
+    apply_parsed_patch(bridge, host, &patches, payload_bytes, maximum_bytes, cancel).await
+}
+
 fn patch_limit(bridge: &RemoteBridge, host: &str, payload_bytes: usize) -> BridgeResult<usize> {
     bridge.runner.config().require_discovered_alias(host)?;
     let maximum_bytes = bridge.runner.config().limits().max_write_bytes;
@@ -669,6 +693,8 @@ fn apply_file(
         ParsedFilePatch::Antigravity { edit, .. } => {
             edit.apply(base, limit).map(PatchedFile::Write)
         }
+        #[cfg(feature = "claude-code")]
+        ParsedFilePatch::ClaudeCode { edit, .. } => edit.apply(base, limit).map(PatchedFile::Write),
     }
 }
 
