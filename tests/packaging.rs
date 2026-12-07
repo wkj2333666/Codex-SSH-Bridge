@@ -110,7 +110,7 @@ fn package_versions_are_coordinated() {
         .as_str()
         .expect("Claude Code plugin version must be a string");
 
-    assert_eq!(cargo_version, "1.4.1");
+    assert_eq!(cargo_version, "1.4.2");
     assert_eq!(lock_version, cargo_version);
     assert_eq!(plugin_version, cargo_version);
     assert_eq!(claude_code_plugin_version, cargo_version);

@@ -1,6 +1,6 @@
 {
   "name": "ssh-bridge",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "Use SSH aliases to inspect and edit remote files, run commands, manage jobs, and forward loopback ports from Claude Code.",
   "author": { "name": "Codex SSH Bridge contributors" },
   "repository": "https://github.com/wkj2333666/Codex-SSH-Bridge",

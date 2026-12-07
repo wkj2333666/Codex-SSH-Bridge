@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "ssh-bridge",
   "displayName": "SSH Bridge",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "Use SSH aliases to read and edit remote files, run commands, manage jobs, and forward loopback ports from Antigravity.",
   "author": { "name": "Codex SSH Bridge contributors" },
   "repository": "https://github.com/wkj2333666/Codex-SSH-Bridge",
