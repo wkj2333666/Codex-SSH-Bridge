@@ -708,48 +708,6 @@ fn open_config(path: &Path) -> BridgeResult<fs::File> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use tempfile::tempdir;
-
-    use super::discover_ssh_aliases_from;
-
-    #[test]
-    fn discovers_quoted_include_path() {
-        let directory = tempdir().unwrap();
-        let included = directory.path().join("tknet.conf");
-        fs::write(&included, "Host quoted\n").unwrap();
-        let config = directory.path().join("config");
-        fs::write(&config, format!("Include \"{}\"\n", included.display())).unwrap();
-
-        assert_eq!(discover_ssh_aliases_from(&config), ["quoted"]);
-    }
-
-    #[test]
-    fn discovers_quoted_include_path_with_spaces() {
-        let directory = tempdir().unwrap();
-        let included = directory.path().join("tknet config.conf");
-        fs::write(&included, "Host quoted-space\n").unwrap();
-        let config = directory.path().join("config");
-        fs::write(&config, format!("Include \"{}\"\n", included.display())).unwrap();
-
-        assert_eq!(discover_ssh_aliases_from(&config), ["quoted-space"]);
-    }
-
-    #[test]
-    fn discovers_unquoted_include_path() {
-        let directory = tempdir().unwrap();
-        let included = directory.path().join("tknet.conf");
-        fs::write(&included, "Host unquoted\n").unwrap();
-        let config = directory.path().join("config");
-        fs::write(&config, format!("Include {}\n", included.display())).unwrap();
-
-        assert_eq!(discover_ssh_aliases_from(&config), ["unquoted"]);
-    }
-}
-
 pub(crate) fn validate_secure_existing_ancestors(path: &Path) -> BridgeResult<()> {
     #[cfg(unix)]
     {
@@ -841,4 +799,46 @@ fn set_private_permissions(file: &fs::File) -> BridgeResult<()> {
             .map_err(BridgeError::io)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    use super::discover_ssh_aliases_from;
+
+    #[test]
+    fn discovers_quoted_include_path() {
+        let directory = tempdir().unwrap();
+        let included = directory.path().join("tknet.conf");
+        fs::write(&included, "Host quoted\n").unwrap();
+        let config = directory.path().join("config");
+        fs::write(&config, format!("Include \"{}\"\n", included.display())).unwrap();
+
+        assert_eq!(discover_ssh_aliases_from(&config), ["quoted"]);
+    }
+
+    #[test]
+    fn discovers_quoted_include_path_with_spaces() {
+        let directory = tempdir().unwrap();
+        let included = directory.path().join("tknet config.conf");
+        fs::write(&included, "Host quoted-space\n").unwrap();
+        let config = directory.path().join("config");
+        fs::write(&config, format!("Include \"{}\"\n", included.display())).unwrap();
+
+        assert_eq!(discover_ssh_aliases_from(&config), ["quoted-space"]);
+    }
+
+    #[test]
+    fn discovers_unquoted_include_path() {
+        let directory = tempdir().unwrap();
+        let included = directory.path().join("tknet.conf");
+        fs::write(&included, "Host unquoted\n").unwrap();
+        let config = directory.path().join("config");
+        fs::write(&config, format!("Include {}\n", included.display())).unwrap();
+
+        assert_eq!(discover_ssh_aliases_from(&config), ["unquoted"]);
+    }
 }
