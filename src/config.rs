@@ -548,8 +548,7 @@ fn collect_ssh_aliases(
         return;
     };
     for line in contents.lines() {
-        let line = line.split('#').next().unwrap_or_default().trim();
-        let mut fields = line.split_whitespace();
+        let mut fields = parse_ssh_config_line(line).into_iter();
         let Some(keyword) = fields.next() else {
             continue;
         };
@@ -559,20 +558,59 @@ fn collect_ssh_aliases(
                     || candidate
                         .bytes()
                         .any(|byte| matches!(byte, b'*' | b'?' | b'['))
-                    || !valid_alias(candidate)
+                    || !valid_alias(&candidate)
                 {
                     continue;
                 }
-                aliases.insert(candidate.to_owned(), ());
+                aliases.insert(candidate, ());
             }
         } else if keyword.eq_ignore_ascii_case("include") {
             for pattern in fields {
-                for included in expand_ssh_include(path, pattern) {
+                for included in expand_ssh_include(path, &pattern) {
                     collect_ssh_aliases(&included, visited, aliases, depth + 1);
                 }
             }
         }
     }
+}
+
+fn parse_ssh_config_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut quote = None;
+    let mut in_field = false;
+
+    for character in line.chars() {
+        if let Some(delimiter) = quote {
+            if character == delimiter {
+                quote = None;
+            } else {
+                field.push(character);
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' => {
+                quote = Some(character);
+                in_field = true;
+            }
+            '#' => break,
+            character if character.is_whitespace() => {
+                if in_field {
+                    fields.push(std::mem::take(&mut field));
+                    in_field = false;
+                }
+            }
+            character => {
+                field.push(character);
+                in_field = true;
+            }
+        }
+    }
+    if in_field {
+        fields.push(field);
+    }
+    fields
 }
 
 fn expand_ssh_include(source: &Path, pattern: &str) -> Vec<PathBuf> {
@@ -761,4 +799,46 @@ fn set_private_permissions(file: &fs::File) -> BridgeResult<()> {
             .map_err(BridgeError::io)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    use super::discover_ssh_aliases_from;
+
+    #[test]
+    fn discovers_quoted_include_path() {
+        let directory = tempdir().unwrap();
+        let included = directory.path().join("tknet.conf");
+        fs::write(&included, "Host quoted\n").unwrap();
+        let config = directory.path().join("config");
+        fs::write(&config, format!("Include \"{}\"\n", included.display())).unwrap();
+
+        assert_eq!(discover_ssh_aliases_from(&config), ["quoted"]);
+    }
+
+    #[test]
+    fn discovers_quoted_include_path_with_spaces() {
+        let directory = tempdir().unwrap();
+        let included = directory.path().join("tknet config.conf");
+        fs::write(&included, "Host quoted-space\n").unwrap();
+        let config = directory.path().join("config");
+        fs::write(&config, format!("Include \"{}\"\n", included.display())).unwrap();
+
+        assert_eq!(discover_ssh_aliases_from(&config), ["quoted-space"]);
+    }
+
+    #[test]
+    fn discovers_unquoted_include_path() {
+        let directory = tempdir().unwrap();
+        let included = directory.path().join("tknet.conf");
+        fs::write(&included, "Host unquoted\n").unwrap();
+        let config = directory.path().join("config");
+        fs::write(&config, format!("Include {}\n", included.display())).unwrap();
+
+        assert_eq!(discover_ssh_aliases_from(&config), ["unquoted"]);
+    }
 }
