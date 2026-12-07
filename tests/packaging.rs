@@ -429,7 +429,6 @@ fn skill_states_remote_shell_output_and_sshfs_boundaries() {
     let skill = read_text("skills/remote-ssh-ops/SKILL.md").to_ascii_lowercase();
     for required in [
         "every path",
-        "untrusted",
         "actual shell",
         "posix",
         "bash-only",
