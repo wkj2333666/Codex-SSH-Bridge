@@ -980,7 +980,668 @@ async fn real_localhost_sshd_covers_transport_shell_files_mutation_and_cancellat
 }
 
 const MOCK_MCP_SECRET: &str = "TOP_SECRET_REMOTE_ONLY";
+const MOCK_HTTP_SECRET: &str = "REMOTE_HTTP_SECRET";
+const MOCK_SSE_SECRET: &str = "REMOTE_SSE_SECRET";
 const MOCK_MCP_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+const MOCK_HTTP_MCP_SCRIPT: &str = r#"#!/usr/bin/env python3
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+from urllib.parse import urlsplit
+
+SECRET = "REMOTE_HTTP_SECRET"
+PORT_FILE = Path(sys.argv[1])
+DELETED_FILE = Path(sys.argv[2])
+
+lock = threading.Lock()
+session_counter = 0
+sessions = {}
+
+
+def tool(name, properties=None):
+    properties = properties or {}
+    return {
+        "name": name,
+        "description": "Mock HTTP fixture tool " + name,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": list(properties),
+            "additionalProperties": False,
+        },
+    }
+
+
+def text_result(text):
+    return {"content": [{"type": "text", "text": text}]}
+
+
+def structured_result(value):
+    return {**text_result(json.dumps(value)), "structuredContent": value}
+
+
+class MockHttpServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        pass
+
+    def check_auth(self):
+        if self.headers.get("Authorization") != f"Bearer {SECRET}":
+            self.send_json(401, {"error": "unauthorized"})
+            return False
+        return True
+
+    def read_body(self):
+        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in transfer_encoding:
+            chunks = []
+            while True:
+                size_line = self.rfile.readline()
+                if not size_line:
+                    break
+                size_str = size_line.split(b";", 1)[0].strip()
+                size = int(size_str, 16)
+                if size == 0:
+                    while True:
+                        trailer = self.rfile.readline()
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                chunks.append(self.rfile.read(size))
+                self.rfile.read(2)
+            return b"".join(chunks)
+        length = int(self.headers.get("Content-Length") or "0")
+        return self.rfile.read(length) if length > 0 else b""
+
+    def send_json(self, status, payload, extra_headers=None):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+        self.close_connection = True
+
+    def send_empty(self, status, extra_headers=None):
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.flush()
+        self.close_connection = True
+
+    def write_chunk(self, payload):
+        if not payload:
+            return
+        self.wfile.write(f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n")
+        self.wfile.flush()
+
+    def do_GET(self):
+        if not self.check_auth():
+            return
+        self.send_empty(405)
+
+    def do_DELETE(self):
+        if not self.check_auth():
+            return
+        if urlsplit(self.path).path != "/mcp":
+            self.send_json(404, {"error": "not found"})
+            return
+        sid = self.headers.get("Mcp-Session-Id")
+        if sid:
+            with lock:
+                state = sessions.get(sid)
+                if state is not None:
+                    state["expired"] = True
+                with DELETED_FILE.open("a", encoding="utf-8") as handle:
+                    handle.write(f"{sid}\n")
+                    handle.flush()
+        self.send_empty(200)
+
+    def do_POST(self):
+        global session_counter
+        if not self.check_auth():
+            return
+        if urlsplit(self.path).path != "/mcp":
+            self.send_json(404, {"error": "not found"})
+            return
+        body = self.read_body()
+        request = json.loads(body.decode("utf-8"))
+        method = request.get("method")
+        request_id = request.get("id")
+        params = request.get("params") or {}
+
+        if method == "initialize":
+            with lock:
+                session_counter += 1
+                sid = f"sess-{session_counter}"
+                sessions[sid] = {"count": 0, "expired": False, "unlocked": False}
+            self.send_json(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"tools": {"listChanged": True}},
+                        "serverInfo": {"name": "mock-http", "version": "1.0"},
+                        "instructions": "Mock Streamable HTTP instructions",
+                    },
+                },
+                {"Mcp-Session-Id": sid},
+            )
+            return
+
+        sid = self.headers.get("Mcp-Session-Id")
+        with lock:
+            state = sessions.get(sid)
+            valid = state is not None and not state["expired"]
+        if not valid:
+            self.send_json(404, {"error": "session expired"})
+            return
+
+        if method == "notifications/initialized" or request_id is None:
+            self.send_empty(202, {"Mcp-Session-Id": sid})
+            return
+
+        if method == "tools/list":
+            cursor = params.get("cursor")
+            if cursor is None:
+                page = {
+                    "tools": [
+                        tool("stateful_echo", {"label": {"type": "string"}}),
+                        tool("stream_progress", {"label": {"type": "string"}}),
+                    ],
+                    "nextCursor": "p2",
+                }
+            elif cursor == "p2":
+                with lock:
+                    unlocked = state["unlocked"]
+                page_tools = [
+                    tool("expire_session"),
+                    tool("read_file", {"path": {"type": "string"}}),
+                ]
+                if unlocked:
+                    page_tools.append(tool("extra_after_refresh"))
+                page = {"tools": page_tools}
+            else:
+                self.send_json(
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": {"code": -32602, "message": "unknown cursor"},
+                    },
+                    {"Mcp-Session-Id": sid},
+                )
+                return
+            self.send_json(
+                200,
+                {"jsonrpc": "2.0", "id": request_id, "result": page},
+                {"Mcp-Session-Id": sid},
+            )
+            return
+
+        if method == "tools/call":
+            name = params["name"]
+            args = params.get("arguments") or {}
+            if name == "stateful_echo":
+                with lock:
+                    state["count"] += 1
+                    count = state["count"]
+                self.send_json(
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": structured_result({
+                            "session_id": sid,
+                            "count": count,
+                            "label": args["label"],
+                        }),
+                    },
+                    {"Mcp-Session-Id": sid},
+                )
+                return
+            if name == "stream_progress":
+                with lock:
+                    state["unlocked"] = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Mcp-Session-Id", sid)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                progress = json.dumps({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {"progressToken": "http-mock", "progress": 1},
+                })
+                changed = json.dumps({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed",
+                })
+                reply = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": structured_result({
+                        "session_id": sid,
+                        "streamed": True,
+                        "label": args["label"],
+                    }),
+                })
+                self.write_chunk(f"event: message\ndata: {progress}\n\n".encode("utf-8"))
+                self.write_chunk(f"event: message\ndata: {changed}\n\n".encode("utf-8"))
+                self.write_chunk(f"event: message\ndata: {reply}\n\n".encode("utf-8"))
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            if name == "expire_session":
+                with lock:
+                    state["expired"] = True
+                self.send_json(404, {"error": "session expired"})
+                return
+            if name == "read_file":
+                content = Path(args["path"]).read_text(encoding="utf-8")
+                self.send_json(
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": text_result(content),
+                    },
+                    {"Mcp-Session-Id": sid},
+                )
+                return
+
+        self.send_json(
+            200,
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32601, "message": "method not found"},
+            },
+            {"Mcp-Session-Id": sid},
+        )
+
+
+server = MockHttpServer(("127.0.0.1", 0), Handler)
+port = server.server_address[1]
+tmp_port = PORT_FILE.with_suffix(".tmp")
+tmp_port.write_text(f"{port}\n", encoding="utf-8")
+os.replace(tmp_port, PORT_FILE)
+server.serve_forever()
+"#;
+
+const MOCK_SSE_MCP_SCRIPT: &str = r#"#!/usr/bin/env python3
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import queue
+import sys
+import threading
+from urllib.parse import parse_qs, urlsplit
+
+SECRET = "REMOTE_SSE_SECRET"
+PORT_FILE = Path(sys.argv[1])
+
+lock = threading.Lock()
+session_counter = 0
+sessions = {}
+
+
+def tool(name, properties=None):
+    properties = properties or {}
+    return {
+        "name": name,
+        "description": "Mock SSE fixture tool " + name,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": list(properties),
+            "additionalProperties": False,
+        },
+    }
+
+
+def structured_result(value):
+    return {
+        "content": [{"type": "text", "text": json.dumps(value)}],
+        "structuredContent": value,
+    }
+
+
+class MockSseServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        pass
+
+    def check_auth(self):
+        if self.headers.get("X-Sse-Token") != SECRET:
+            self.send_json(401, {"error": "unauthorized"})
+            return False
+        return True
+
+    def read_body(self):
+        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in transfer_encoding:
+            chunks = []
+            while True:
+                size_line = self.rfile.readline()
+                if not size_line:
+                    break
+                size_str = size_line.split(b";", 1)[0].strip()
+                size = int(size_str, 16)
+                if size == 0:
+                    while True:
+                        trailer = self.rfile.readline()
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                chunks.append(self.rfile.read(size))
+                self.rfile.read(2)
+            return b"".join(chunks)
+        length = int(self.headers.get("Content-Length") or "0")
+        return self.rfile.read(length) if length > 0 else b""
+
+    def send_json(self, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+        self.close_connection = True
+
+    def send_empty(self, status):
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.flush()
+        self.close_connection = True
+
+    def do_GET(self):
+        global session_counter
+        if not self.check_auth():
+            return
+        if urlsplit(self.path).path != "/sse":
+            self.send_json(404, {"error": "not found"})
+            return
+        with lock:
+            session_counter += 1
+            sid = str(session_counter)
+            session = {
+                "queue": queue.Queue(),
+                "values": [],
+                "ping_counter": 0,
+                "pending_pings": {},
+            }
+            sessions[sid] = session
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        try:
+            endpoint_event = f"event: endpoint\ndata: /messages?sid={sid}\n\n".encode("utf-8")
+            self.wfile.write(endpoint_event)
+            self.wfile.flush()
+            while True:
+                try:
+                    event_name, data = session["queue"].get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if event_name is None:
+                    break
+                frame = f"event: {event_name}\ndata: {data}\n\n".encode("utf-8")
+                self.wfile.write(frame)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            with lock:
+                sessions.pop(sid, None)
+
+    def do_POST(self):
+        if not self.check_auth():
+            return
+        parsed = urlsplit(self.path)
+        if parsed.path != "/messages":
+            self.send_json(404, {"error": "not found"})
+            return
+        sid = (parse_qs(parsed.query).get("sid") or [None])[0]
+        with lock:
+            session = sessions.get(sid)
+        if session is None:
+            self.send_json(404, {"error": "unknown session"})
+            return
+
+        body = self.read_body()
+        msg = json.loads(body.decode("utf-8"))
+        method = msg.get("method")
+        request_id = msg.get("id")
+        params = msg.get("params") or {}
+
+        if method is None:
+            if request_id is not None and msg.get("result") == {}:
+                with lock:
+                    event = session["pending_pings"].pop(request_id, None)
+                if event is not None:
+                    event.set()
+            self.send_empty(202)
+            return
+
+        if method == "initialize":
+            session["queue"].put((
+                "message",
+                json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "mock-sse", "version": "1.0"},
+                        "instructions": "Mock Legacy SSE instructions",
+                    },
+                }),
+            ))
+            self.send_empty(202)
+            return
+
+        if method == "notifications/initialized" or request_id is None:
+            self.send_empty(202)
+            return
+
+        if method == "tools/list":
+            session["queue"].put((
+                "message",
+                json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {
+                        "tools": [
+                            tool("sse_state", {"value": {"type": "string"}}),
+                        ]
+                    },
+                }),
+            ))
+            self.send_empty(202)
+            return
+
+        if method == "tools/call":
+            name = params["name"]
+            args = params.get("arguments") or {}
+            if name == "sse_state":
+                value = args["value"]
+
+                def run_sse_state():
+                    with lock:
+                        session["ping_counter"] += 1
+                        ping_id = f"sse-ping-{session['ping_counter']}"
+                        ack = threading.Event()
+                        session["pending_pings"][ping_id] = ack
+                    session["queue"].put((
+                        "message",
+                        json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": ping_id,
+                            "method": "ping",
+                        }),
+                    ))
+                    if not ack.wait(timeout=5.0):
+                        session["queue"].put((
+                            "message",
+                            json.dumps({
+                                "jsonrpc": "2.0",
+                                "id": request_id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": "bridge did not acknowledge SSE server ping",
+                                },
+                            }),
+                        ))
+                        return
+                    with lock:
+                        session["values"].append(value)
+                        snapshot = list(session["values"])
+                    session["queue"].put((
+                        "message",
+                        json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": structured_result({
+                                "values": snapshot,
+                                "ping_acked": True,
+                            }),
+                        }),
+                    ))
+
+                self.send_empty(202)
+                threading.Thread(target=run_sse_state, daemon=True).start()
+                return
+
+        session["queue"].put((
+            "message",
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32601, "message": "method not found"},
+            }),
+        ))
+        self.send_empty(202)
+
+
+server = MockSseServer(("127.0.0.1", 0), Handler)
+port = server.server_address[1]
+tmp_port = PORT_FILE.with_suffix(".tmp")
+tmp_port.write_text(f"{port}\n", encoding="utf-8")
+os.replace(tmp_port, PORT_FILE)
+server.serve_forever()
+"#;
+
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        match self.child.as_mut() {
+            Some(child) => child.try_wait(),
+            None => Ok(None),
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+async fn spawn_mock_python_server(
+    script_path: &Path,
+    script_body: &str,
+    port_file: &Path,
+    stderr_path: &Path,
+    extra_args: &[&Path],
+) -> (ChildGuard, u16) {
+    fs::write(script_path, script_body).expect("write mock python server script");
+    set_mode(script_path, 0o700).expect("chmod mock python server script");
+    let stderr_file = fs::File::create(stderr_path).expect("create mock python server stderr file");
+    let mut command = Command::new("python3");
+    command
+        .arg(script_path)
+        .arg(port_file)
+        .args(extra_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file));
+    let mut guard = ChildGuard::new(command.spawn().expect("spawn mock python MCP server"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if port_file.is_file() {
+            let port = fs::read_to_string(port_file)
+                .expect("read mock server port file")
+                .trim()
+                .parse::<u16>()
+                .expect("parse mock server port");
+            return (guard, port);
+        }
+        if let Some(status) = guard.try_wait().expect("poll mock python server status") {
+            panic!(
+                "mock python server {} exited early with {status}: {}",
+                script_path.display(),
+                read_diagnostic(stderr_path),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "mock python server {} did not report a port in time: {}",
+        script_path.display(),
+        read_diagnostic(stderr_path),
+    );
+}
 
 const MOCK_MCP_SCRIPT: &str = r#"#!/usr/bin/env python3
 import json
@@ -1144,6 +1805,24 @@ async fn verify_remote_skills_and_mcp(bridge: &RemoteBridge, root: &str, remote_
         "---\nname: user-skill\ndescription: Project override\n---\n",
     );
 
+    let http_deleted_sessions = root_path.join("http-deleted-sessions");
+    let (_http_server, http_port) = spawn_mock_python_server(
+        &root_path.join("mock-streamable-http.py"),
+        MOCK_HTTP_MCP_SCRIPT,
+        &root_path.join("mock-http.port"),
+        &root_path.join("mock-http.stderr"),
+        &[&http_deleted_sessions],
+    )
+    .await;
+    let (_sse_server, sse_port) = spawn_mock_python_server(
+        &root_path.join("mock-legacy-sse.py"),
+        MOCK_SSE_MCP_SCRIPT,
+        &root_path.join("mock-sse.port"),
+        &root_path.join("mock-sse.stderr"),
+        &[],
+    )
+    .await;
+
     let script = root_path.join("mock-rea-mcp");
     fs::write(&script, MOCK_MCP_SCRIPT).unwrap();
     set_mode(&script, 0o700).unwrap();
@@ -1167,8 +1846,13 @@ command = {script}
 command = "/usr/local/bin/codex-ssh-bridge"
 args = ["mcp"]
 
-[mcp_servers.http-only]
-url = "http://127.0.0.1:9999/mcp"
+[mcp_servers.mock-http]
+url = "http://127.0.0.1:{http_port}/mcp"
+http_headers = {{ "Authorization" = "Bearer {MOCK_HTTP_SECRET}" }}
+
+[mcp_servers.mock-sse]
+url = "http://127.0.0.1:{sse_port}/sse"
+http_headers = {{ "X-Sse-Token" = "{MOCK_SSE_SECRET}" }}
 "#,
             script = json!(script),
         ),
@@ -1240,24 +1924,34 @@ url = "http://127.0.0.1:9999/mcp"
     let inventory = list(Some(cwd), None, None)
         .await
         .expect("discover host and project MCP configs over SSH");
+    let inventory_json = serde_json::to_string(&inventory.output).unwrap();
+    for secret in [MOCK_MCP_SECRET, MOCK_HTTP_SECRET, MOCK_SSE_SECRET] {
+        assert!(
+            !inventory_json.contains(secret),
+            "discovery leaked secret {secret}"
+        );
+    }
     let RemoteMcpListOutput::Servers { servers, .. } = inventory.output else {
         panic!("inventory must return servers");
     };
-    assert_eq!(servers.len(), 3);
-    let mock = servers
-        .iter()
-        .find(|server| server.name == "mock-rea")
-        .unwrap();
-    assert_eq!(serde_json::to_value(mock.transport).unwrap(), "stdio");
-    assert!(mock.supported);
-    assert_eq!(mock.state, "stopped");
-    let http = servers
-        .iter()
-        .find(|server| server.name == "http-only")
-        .unwrap();
-    assert_eq!(serde_json::to_value(http.transport).unwrap(), "http");
-    assert!(!http.supported);
-    assert!(servers.iter().any(|server| server.name == "project-rea"));
+    assert_eq!(servers.len(), 4);
+    for (name, expected_transport) in [
+        ("mock-rea", "stdio"),
+        ("mock-http", "http"),
+        ("mock-sse", "sse"),
+        ("project-rea", "stdio"),
+    ] {
+        let entry = servers
+            .iter()
+            .find(|server| server.name == name)
+            .unwrap_or_else(|| panic!("missing discovered server {name}: {servers:?}"));
+        assert_eq!(
+            serde_json::to_value(entry.transport).unwrap(),
+            expected_transport
+        );
+        assert!(entry.supported, "{name} must be supported");
+        assert_eq!(entry.state, "stopped", "{name} must start stopped");
+    }
     assert!(!root_path.join("mock-rea-started").exists());
 
     let catalog = list(None, Some("mock-rea"), None)
@@ -1364,23 +2058,6 @@ url = "http://127.0.0.1:9999/mcp"
     assert_ne!(restarted_pid, pid);
     assert_eq!(restarted["label"], "after crash");
 
-    let http_error = bridge
-        .mcp_call(
-            RemoteMcpCallRequest {
-                host: BASH_HOST.to_owned(),
-                server: "http-only".to_owned(),
-                tool: "anything".to_owned(),
-                arguments: None,
-                cwd: None,
-                timeout_ms: None,
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .expect_err("HTTP MCP must report unsupported proxying");
-    assert_eq!(http_error.code, ErrorCode::InvalidArgument);
-    assert!(http_error.message.contains("remote_forward_port"));
-
     let close = || {
         bridge.mcp_close(RemoteMcpCloseRequest {
             host: BASH_HOST.to_owned(),
@@ -1400,6 +2077,254 @@ url = "http://127.0.0.1:9999/mcp"
     );
     wait_process_absent(restarted_pid, Duration::from_secs(2))
         .expect("closing the MCP session must stop its remote process");
+
+    // Streamable HTTP MCP flow over real sshd + ControlMaster (-W).
+    let http_catalog = list(None, Some("mock-http"), None)
+        .await
+        .expect("lazily connect and list the Streamable HTTP MCP server");
+    let RemoteMcpListOutput::Tools {
+        instructions,
+        total_tools,
+        tools,
+        ..
+    } = http_catalog.output
+    else {
+        panic!("Streamable HTTP server list must return its tool catalog");
+    };
+    assert_eq!(
+        instructions.as_deref(),
+        Some("Mock Streamable HTTP instructions")
+    );
+    assert_eq!(total_tools, 4);
+    assert_eq!(tools.len(), 4);
+    for expected in [
+        "stateful_echo",
+        "stream_progress",
+        "expire_session",
+        "read_file",
+    ] {
+        assert!(
+            tools.iter().any(|tool| tool.name == expected),
+            "Streamable HTTP paginated catalog omitted {expected}: {tools:?}"
+        );
+    }
+    assert!(
+        !tools.iter().any(|tool| tool.name == "extra_after_refresh"),
+        "extra_after_refresh must not appear before list_changed"
+    );
+
+    let http_schemas = list(
+        None,
+        Some("mock-http"),
+        Some(vec![
+            "stateful_echo".to_owned(),
+            "missing_http_tool".to_owned(),
+        ]),
+    )
+    .await
+    .expect("load selective schemas from Streamable HTTP MCP server");
+    let RemoteMcpListOutput::Schemas {
+        tools: schema_tools,
+        missing_tools,
+        ..
+    } = http_schemas.output
+    else {
+        panic!("selective schema list must return Schemas");
+    };
+    assert_eq!(schema_tools.len(), 1);
+    assert_eq!(schema_tools[0].name, "stateful_echo");
+    assert_eq!(missing_tools, ["missing_http_tool"]);
+
+    let call_http = |tool: &str, arguments| {
+        bridge.mcp_call(
+            RemoteMcpCallRequest {
+                host: BASH_HOST.to_owned(),
+                server: "mock-http".to_owned(),
+                tool: tool.to_owned(),
+                arguments,
+                cwd: None,
+                timeout_ms: None,
+            },
+            CancellationToken::new(),
+        )
+    };
+    let echo1 = call_http("stateful_echo", Some(json!({"label": "first"})))
+        .await
+        .expect("first stateful_echo over Streamable HTTP")
+        .structured_content
+        .expect("stateful_echo structuredContent");
+    assert_eq!(
+        echo1,
+        json!({"session_id": "sess-1", "count": 1, "label": "first"})
+    );
+    let echo2 = call_http("stateful_echo", Some(json!({"label": "second"})))
+        .await
+        .expect("second stateful_echo over Streamable HTTP")
+        .structured_content
+        .expect("stateful_echo structuredContent");
+    assert_eq!(
+        echo2,
+        json!({"session_id": "sess-1", "count": 2, "label": "second"})
+    );
+
+    let streamed = call_http("stream_progress", Some(json!({"label": "sse-call"})))
+        .await
+        .expect("streamed SSE tools/call over Streamable HTTP")
+        .structured_content
+        .expect("stream_progress structuredContent");
+    assert_eq!(
+        streamed,
+        json!({"session_id": "sess-1", "streamed": true, "label": "sse-call"})
+    );
+    let refreshed_catalog = list(None, Some("mock-http"), None)
+        .await
+        .expect("list Streamable HTTP tools after list_changed notification");
+    let RemoteMcpListOutput::Tools {
+        total_tools, tools, ..
+    } = refreshed_catalog.output
+    else {
+        panic!("refreshed Streamable HTTP list must return Tools");
+    };
+    assert_eq!(total_tools, 5);
+    assert!(
+        tools.iter().any(|tool| tool.name == "extra_after_refresh"),
+        "list_changed notification must invalidate and refresh the HTTP catalog: {tools:?}"
+    );
+
+    let http_buffered_path = format!("{root}/mcp-http-buffered.txt");
+    let http_buffered_body = "http edit cache barrier\nremote file contents\n";
+    bridge
+        .write(
+            WriteRequest {
+                host: BASH_HOST.to_owned(),
+                path: http_buffered_path.clone(),
+                content: http_buffered_body.to_owned(),
+                encoding: WriteEncoding::Utf8,
+                mode: WriteMode::Create,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("buffer a remote file for HTTP MCP barrier");
+    assert!(
+        !Path::new(&http_buffered_path).exists(),
+        "the edit must start buffered"
+    );
+    let http_file = call_http("read_file", Some(json!({"path": http_buffered_path})))
+        .await
+        .expect("Streamable HTTP MCP call must flush buffered edits before reading");
+    assert_eq!(http_file.text, http_buffered_body);
+
+    let expired = call_http("expire_session", None)
+        .await
+        .expect_err("expired Streamable HTTP session must fail cleanly without silent retry");
+    assert_eq!(expired.code, ErrorCode::RemoteExit);
+    let reinitialized = call_http("stateful_echo", Some(json!({"label": "after-expire"})))
+        .await
+        .expect("next call after expired HTTP session must transparently re-initialize")
+        .structured_content
+        .expect("reinitialized stateful_echo structuredContent");
+    assert_eq!(
+        reinitialized,
+        json!({"session_id": "sess-2", "count": 1, "label": "after-expire"})
+    );
+
+    let close_http = || {
+        bridge.mcp_close(RemoteMcpCloseRequest {
+            host: BASH_HOST.to_owned(),
+            server: Some("mock-http".to_owned()),
+        })
+    };
+    assert_eq!(
+        close_http()
+            .await
+            .expect("close Streamable HTTP MCP session")
+            .closed,
+        ["mock-http"]
+    );
+    assert!(
+        close_http()
+            .await
+            .expect("closing Streamable HTTP MCP session is idempotent")
+            .closed
+            .is_empty()
+    );
+    let deleted_sessions = fs::read_to_string(&http_deleted_sessions)
+        .expect("closing Streamable HTTP session must send DELETE teardown");
+    assert!(
+        deleted_sessions.lines().any(|line| line == "sess-2"),
+        "DELETE teardown must record sess-2, got: {deleted_sessions:?}"
+    );
+
+    // Legacy HTTP+SSE MCP flow over real sshd + ControlMaster (-W).
+    let sse_catalog = list(None, Some("mock-sse"), None)
+        .await
+        .expect("lazily connect and list the Legacy SSE MCP server");
+    let RemoteMcpListOutput::Tools {
+        instructions,
+        total_tools,
+        tools,
+        ..
+    } = sse_catalog.output
+    else {
+        panic!("Legacy SSE server list must return its tool catalog");
+    };
+    assert_eq!(
+        instructions.as_deref(),
+        Some("Mock Legacy SSE instructions")
+    );
+    assert_eq!(total_tools, 1);
+    assert_eq!(tools[0].name, "sse_state");
+
+    let call_sse = |value: &str| {
+        bridge.mcp_call(
+            RemoteMcpCallRequest {
+                host: BASH_HOST.to_owned(),
+                server: "mock-sse".to_owned(),
+                tool: "sse_state".to_owned(),
+                arguments: Some(json!({"value": value})),
+                cwd: None,
+                timeout_ms: None,
+            },
+            CancellationToken::new(),
+        )
+    };
+    let sse1 = call_sse("alpha")
+        .await
+        .expect("first sse_state call over Legacy SSE with server ping")
+        .structured_content
+        .expect("sse_state structuredContent");
+    assert_eq!(sse1, json!({"values": ["alpha"], "ping_acked": true}));
+    let sse2 = call_sse("beta")
+        .await
+        .expect("second sse_state call over Legacy SSE persisting state")
+        .structured_content
+        .expect("sse_state structuredContent");
+    assert_eq!(
+        sse2,
+        json!({"values": ["alpha", "beta"], "ping_acked": true})
+    );
+
+    let close_sse = || {
+        bridge.mcp_close(RemoteMcpCloseRequest {
+            host: BASH_HOST.to_owned(),
+            server: Some("mock-sse".to_owned()),
+        })
+    };
+    assert_eq!(
+        close_sse()
+            .await
+            .expect("close Legacy SSE MCP session")
+            .closed,
+        ["mock-sse"]
+    );
+    assert!(
+        close_sse()
+            .await
+            .expect("closing Legacy SSE MCP session is idempotent")
+            .closed
+            .is_empty()
+    );
 }
 
 async fn verify_remote_mcp_wire(tools: &impl ToolService, root: &str) {
@@ -1423,19 +2348,33 @@ async fn verify_remote_mcp_wire(tools: &impl ToolService, root: &str) {
     .await;
     assert!(!inventory.is_error, "{inventory:?}");
     let wire = serde_json::to_value(&inventory).unwrap();
-    assert!(!wire["content"].to_string().contains(MOCK_MCP_SECRET));
-    assert!(
-        !wire["structuredContent"]
-            .to_string()
-            .contains(MOCK_MCP_SECRET)
-    );
-    assert!(
-        inventory.structured_content["servers"]
-            .as_array()
-            .unwrap()
+    let wire_content = wire["content"].to_string();
+    let wire_structured = wire["structuredContent"].to_string();
+    for secret in [MOCK_MCP_SECRET, MOCK_HTTP_SECRET, MOCK_SSE_SECRET] {
+        assert!(
+            !wire_content.contains(secret),
+            "wire content leaked secret {secret}"
+        );
+        assert!(
+            !wire_structured.contains(secret),
+            "wire structuredContent leaked secret {secret}"
+        );
+    }
+    let discovered_servers = inventory.structured_content["servers"].as_array().unwrap();
+    for (name, transport) in [
+        ("mock-rea", "stdio"),
+        ("mock-http", "http"),
+        ("mock-sse", "sse"),
+        ("project-rea", "stdio"),
+    ] {
+        let server = discovered_servers
             .iter()
-            .any(|server| server["name"] == "project-rea"),
-    );
+            .find(|server| server["name"] == name)
+            .unwrap_or_else(|| panic!("wire inventory omitted {name}: {discovered_servers:?}"));
+        assert_eq!(server["transport"], transport);
+        assert_eq!(server["supported"], true);
+        assert_eq!(server["state"], "stopped");
+    }
     let user_inventory = call("remote_mcp_list", json!({"host": BASH_HOST})).await;
     assert!(!user_inventory.is_error, "{user_inventory:?}");
     assert!(

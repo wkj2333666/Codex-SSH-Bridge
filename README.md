@@ -267,26 +267,31 @@ selection (`bash` remains the default unless the caller explicitly requests
 
 ## Remote skills and MCP servers
 
-Codex, Antigravity, and Claude Code can use skills and stdio MCP servers
-already configured on the selected SSH host. Pass an absolute remote `cwd`
-to include project skills and server configuration.
+Codex, Antigravity, and Claude Code can use skills and stdio, Streamable HTTP,
+and Legacy SSE MCP servers already configured on the selected SSH host. Pass an
+absolute remote `cwd` to include project skills and server configuration.
 
 1. Use `remote_skills` to list skill metadata. Project skills take precedence
    over user skills with the same name. Filter with `query` and open a returned
    `SKILL.md` path with `remote_read`.
-2. Use `remote_mcp_list` with `host` and optional `cwd` to discover servers
-   without starting them. Add `server` to lazily load its compact tool catalog,
+2. Use `remote_mcp_list` with `host` and optional `cwd` to discover configured
+   stdio, Streamable HTTP, and Legacy SSE servers without starting or
+   connecting to them. Add `server` to lazily load its compact tool catalog,
    and pass exact tool names in `tools` to retrieve just those input schemas.
 3. Use `remote_mcp_call` with `host`, `server`, `tool`, and `arguments`. Keep the
    same `cwd` for a project server. Calls synchronize buffered edits and reuse
-   the live server process, so its state survives across calls. Page large text
-   results with `remote_output_read` when they include an `output_ref`.
+   the live session (stdio process, Streamable HTTP session, or Legacy SSE
+   stream), so session state survives across calls. Page large text results
+   with `remote_output_read` when they include an `output_ref`.
 4. Use `remote_mcp_close` with `host` and `server` to end a session, or with
    `host` alone to end all of that host's sessions. Repeated closes are safe.
 
-Discovery reports HTTP and SSE servers with `supported: false`. Use
-`remote_forward_port` to access a remote loopback endpoint. Server environment
-values and headers stay out of discovery results.
+Plain `http://` MCP endpoints connect through OpenSSH direct-TCP (`-W`) over
+the host's persistent SSH session with no extra remote utilities; `https://`
+endpoints use remote `curl` with headers and request bodies passed over stdin
+so secrets stay out of command lines and temporary files. Server environment
+values and headers stay out of discovery results. Use `remote_forward_port`
+when you also need direct local access to a remote loopback service.
 
 ## Port forwarding
 

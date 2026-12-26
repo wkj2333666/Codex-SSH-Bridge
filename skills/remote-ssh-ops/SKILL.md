@@ -67,9 +67,9 @@ of the remote state is more important.
 ## Remote skills and MCP servers
 
 - Use `remote_skills` with the selected `host` to discover skill metadata. Pass an absolute remote `cwd` to include project skills, which take precedence over user skills with the same name. Use `query` to filter by name or description and `remote_read` to open the returned `SKILL.md` path.
-- Use `remote_mcp_list` with `host` and an optional absolute `cwd` to discover configured servers without starting them. Add `server` for a compact tool catalog, `query` to filter it, and `tools` with exact names to load only the schemas you need. Use `refresh: true` with `server` to refresh its catalog.
-- Use `remote_mcp_call` with `host`, `server`, `tool`, and the schema's `arguments`. Keep the same project `cwd` when using a project server. Calls synchronize buffered edits and reuse the host's live stdio server process, preserving session state. Page an `output_ref` with `remote_output_read`.
-- Use `remote_mcp_close` with `host` and `server` when done, or pass just `host` to close all of its sessions. Repeated closes are safe. HTTP and SSE entries appear in discovery with `supported: false`. Use `remote_forward_port` for remote loopback service access.
+- Use `remote_mcp_list` with `host` and an optional absolute `cwd` to discover configured stdio, Streamable HTTP, and Legacy SSE MCP servers without starting or connecting to them. Add `server` for a compact tool catalog, `query` to filter it, and `tools` with exact names to load only the schemas you need. Use `refresh: true` with `server` to refresh its catalog. Configured headers and environment values stay out of discovery output.
+- Use `remote_mcp_call` with `host`, `server`, `tool`, and the schema's `arguments`. Keep the same project `cwd` when using a project server. Calls synchronize buffered edits and reuse the host's live session (stdio process, Streamable HTTP session, or Legacy SSE stream), preserving session state. Plain `http://` endpoints tunnel over SSH direct-TCP (`-W`) without extra remote utilities; `https://` endpoints use remote `curl` with headers passed over stdin. Page an `output_ref` with `remote_output_read`.
+- Use `remote_mcp_close` with `host` and `server` when done, or pass just `host` to close all of its sessions. Repeated closes are safe. Use `remote_forward_port` when you also need direct local access to a remote loopback service.
 
 ## Showing a remote image
 
