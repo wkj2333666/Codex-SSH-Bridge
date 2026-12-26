@@ -29,12 +29,15 @@ mod edit_cache;
 mod edit_sync;
 mod forward;
 mod job;
+mod mcp_config;
+mod mcp_proxy;
 mod metadata;
 mod patch;
 mod protocol;
 mod read;
 mod run;
 mod search;
+mod skills;
 mod view_image;
 mod write;
 
@@ -46,6 +49,13 @@ pub use job::{
     RemoteJobLogsRequest, RemoteJobLogsResult, RemoteJobStartRequest, RemoteJobStartResult,
     RemoteJobStatusResult,
 };
+pub use mcp_config::RemoteMcpTransportKind;
+pub use mcp_proxy::{
+    RemoteMcpCallRequest, RemoteMcpCallResult, RemoteMcpCloseRequest, RemoteMcpCloseResult,
+    RemoteMcpImageBlock, RemoteMcpListOutput, RemoteMcpListRequest, RemoteMcpListResult,
+    RemoteMcpServerSummary, RemoteMcpToolSchema, RemoteMcpToolSummary,
+};
+pub use skills::{RemoteSkillEntry, RemoteSkillsRequest, RemoteSkillsResult};
 
 const MAX_INPUT_PATH_BYTES: usize = 64 * 1024;
 const MAX_STAT_PATHS: usize = 256;
@@ -72,6 +82,7 @@ pub struct RemoteBridge {
     edit_cache: Arc<edit_cache::EditCache>,
     edit_buffering_enabled: bool,
     forwards: forward::ForwardManager,
+    mcp_sessions: Arc<mcp_proxy::RemoteMcpManager>,
 }
 
 fn attach_fixed_result_context(
@@ -244,6 +255,7 @@ impl RemoteBridge {
             edit_cache,
             edit_buffering_enabled,
             forwards: forward::ForwardManager::default(),
+            mcp_sessions: Arc::default(),
         }
     }
 
@@ -259,6 +271,7 @@ impl RemoteBridge {
     }
 
     pub async fn shutdown(&self) -> BridgeResult<()> {
+        self.mcp_sessions.shutdown().await;
         self.forwards.shutdown().await;
         self.edit_cache.shutdown().await.map_err(edit_bridge_error)
     }
@@ -362,6 +375,55 @@ impl RemoteBridge {
         let resolved = resolve_search(self.runner.config(), request)?;
         self.edit_barrier(&resolved.host, cancel.clone()).await?;
         search::search(self, resolved, cancel).await
+    }
+
+    pub async fn skills(
+        &self,
+        request: RemoteSkillsRequest,
+        cancel: CancellationToken,
+    ) -> BridgeResult<RemoteSkillsResult> {
+        self.runner
+            .config()
+            .require_discovered_alias(&request.host)?;
+        self.edit_barrier(&request.host, cancel.clone()).await?;
+        skills::list(self, request, cancel).await
+    }
+
+    pub async fn mcp_list(
+        &self,
+        request: RemoteMcpListRequest,
+        cancel: CancellationToken,
+    ) -> BridgeResult<RemoteMcpListResult> {
+        self.runner
+            .config()
+            .require_discovered_alias(&request.host)?;
+        self.edit_barrier(&request.host, cancel.clone()).await?;
+        mcp_proxy::list(self, request, cancel).await
+    }
+
+    pub async fn mcp_call(
+        &self,
+        request: RemoteMcpCallRequest,
+        cancel: CancellationToken,
+    ) -> BridgeResult<RemoteMcpCallResult> {
+        self.runner
+            .config()
+            .require_discovered_alias(&request.host)?;
+        let host = request.host.clone();
+        self.edit_barrier(&host, cancel.clone()).await?;
+        let result = mcp_proxy::call(self, request, cancel).await;
+        self.edit_cache.invalidate_clean_host(&host).await;
+        result
+    }
+
+    pub async fn mcp_close(
+        &self,
+        request: RemoteMcpCloseRequest,
+    ) -> BridgeResult<RemoteMcpCloseResult> {
+        self.runner
+            .config()
+            .require_discovered_alias(&request.host)?;
+        mcp_proxy::close(self, request).await
     }
 
     pub async fn run(
