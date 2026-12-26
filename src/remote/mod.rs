@@ -30,6 +30,7 @@ mod edit_sync;
 mod forward;
 mod job;
 mod mcp_config;
+mod mcp_http;
 mod mcp_proxy;
 mod metadata;
 mod patch;
