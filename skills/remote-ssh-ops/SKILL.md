@@ -64,6 +64,13 @@ of the remote state is more important.
 4. Verify once with `remote_run` at a meaningful behavior boundary. Do not batch unrelated changes or postpone a required RED→GREEN verification. Read `output`, then check `exit_code`, truncation, mutation uncertainty, and process-continuation uncertainty when present.
 5. When `truncated` is true and `output_ref` is present, page it with `remote_output_read` and read each page's `output`; do not rerun a command merely to recover omitted output.
 
+## Remote skills and MCP servers
+
+- Use `remote_skills` with the selected `host` to discover skill metadata. Pass an absolute remote `cwd` to include project skills, which take precedence over user skills with the same name. Use `query` to filter by name or description and `remote_read` to open the returned `SKILL.md` path.
+- Use `remote_mcp_list` with `host` and an optional absolute `cwd` to discover configured servers without starting them. Add `server` for a compact tool catalog, `query` to filter it, and `tools` with exact names to load only the schemas you need. Use `refresh: true` with `server` to refresh its catalog.
+- Use `remote_mcp_call` with `host`, `server`, `tool`, and the schema's `arguments`. Keep the same project `cwd` when using a project server. Calls synchronize buffered edits and reuse the host's live stdio server process, preserving session state. Page an `output_ref` with `remote_output_read`.
+- Use `remote_mcp_close` with `host` and `server` when done, or pass just `host` to close all of its sessions. Repeated closes are safe. HTTP and SSE entries appear in discovery with `supported: false`. Use `remote_forward_port` for remote loopback service access.
+
 ## Showing a remote image
 
 When the user asks to see a remote image in Codex, invoke `remote_view_image`

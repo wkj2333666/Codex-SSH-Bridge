@@ -265,6 +265,29 @@ The internally selected helper transport does not change command shell
 selection (`bash` remains the default unless the caller explicitly requests
 `sh` or `login`).
 
+## Remote skills and MCP servers
+
+Codex, Antigravity, and Claude Code can use skills and stdio MCP servers
+already configured on the selected SSH host. Pass an absolute remote `cwd`
+to include project skills and server configuration.
+
+1. Use `remote_skills` to list skill metadata. Project skills take precedence
+   over user skills with the same name. Filter with `query` and open a returned
+   `SKILL.md` path with `remote_read`.
+2. Use `remote_mcp_list` with `host` and optional `cwd` to discover servers
+   without starting them. Add `server` to lazily load its compact tool catalog,
+   and pass exact tool names in `tools` to retrieve just those input schemas.
+3. Use `remote_mcp_call` with `host`, `server`, `tool`, and `arguments`. Keep the
+   same `cwd` for a project server. Calls synchronize buffered edits and reuse
+   the live server process, so its state survives across calls. Page large text
+   results with `remote_output_read` when they include an `output_ref`.
+4. Use `remote_mcp_close` with `host` and `server` to end a session, or with
+   `host` alone to end all of that host's sessions. Repeated closes are safe.
+
+Discovery reports HTTP and SSE servers with `supported: false`. Use
+`remote_forward_port` to access a remote loopback endpoint. Server environment
+values and headers stay out of discovery results.
+
 ## Port forwarding
 
 `remote_forward_port({"host":"tkmain","remote_port":9860,"local_port":9860})`

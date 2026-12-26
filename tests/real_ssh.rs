@@ -14,15 +14,19 @@ use std::time::{Duration, Instant};
 
 use codex_ssh_bridge::config::{Config, HostLimitOverrides, HostProfile};
 use codex_ssh_bridge::job_protocol::{JobLogEncoding, JobState};
+use codex_ssh_bridge::mcp::{Content, ToolCallContext, ToolService, WireBudget};
 use codex_ssh_bridge::output::OutputStore;
 use codex_ssh_bridge::remote::{
     ApplyPatchRequest, EncodedValue, ListRequest, ReadEntry, ReadRequest, RemoteBridge,
     RemoteFileKind, RemoteJobIdRequest, RemoteJobListRequest, RemoteJobLogsRequest,
-    RemoteJobStartRequest, RemoteRunRequest, RunShell, SearchRequest, ShellName, StatEntry,
-    StatRequest, ValueEncoding, WriteEncoding, WriteMode, WriteOperation, WriteRequest,
+    RemoteJobStartRequest, RemoteMcpCallRequest, RemoteMcpCloseRequest, RemoteMcpListOutput,
+    RemoteMcpListRequest, RemoteRunRequest, RemoteSkillsRequest, RunShell, SearchRequest,
+    ShellName, StatEntry, StatRequest, ValueEncoding, WriteEncoding, WriteMode, WriteOperation,
+    WriteRequest,
 };
 use codex_ssh_bridge::ssh::{RuntimePaths, SshRunner};
 use codex_ssh_bridge::{ErrorCode, quote};
+use serde_json::json;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +37,7 @@ const WRONG_KEY_HOST: &str = "real-wrong-key";
 struct RealSshFixture {
     _tree: TempDir,
     root: PathBuf,
+    remote_home: PathBuf,
     client_config: PathBuf,
     ssh_wrapper: PathBuf,
     daemon: Option<Child>,
@@ -84,6 +89,9 @@ impl RealSshFixture {
             .map_err(display_io("cannot create quoting fixture directory"))?;
         fs::write(root.join("seed.txt"), b"alpha needle omega\nsecond line\n")
             .map_err(display_io("cannot write seed file"))?;
+        let remote_home = tree.path().join("remote-home");
+        fs::create_dir(&remote_home).map_err(display_io("cannot create remote home"))?;
+        set_mode(&remote_home, 0o700)?;
 
         let host_key = tree.path().join("host_ed25519");
         let wrong_host_key = tree.path().join("wrong_host_ed25519");
@@ -105,7 +113,9 @@ impl RealSshFixture {
         fs::write(
             &dispatcher,
             format!(
-                "#!/bin/sh\nset -eu\nif [ \"${{CODEX_TEST_NO_BASH:-0}}\" = 1 ]; then\n    PATH={}\n    export PATH\nfi\nexec /bin/sh -c \"${{SSH_ORIGINAL_COMMAND:?missing SSH_ORIGINAL_COMMAND}}\"\n",
+                "#!/bin/sh\nset -eu\nexport HOME={}\nif [ \"${{CODEX_TEST_NO_BASH:-0}}\" = 1 ]; then\n    PATH={}\n    export PATH\nfi\nexec /bin/sh -c \"${{SSH_ORIGINAL_COMMAND:?missing SSH_ORIGINAL_COMMAND}}\"\n",
+                quote::shell_word(config_path(&remote_home)?)
+                    .map_err(|error| format!("cannot quote remote home: {error:?}"))?,
                 quote::shell_word(
                     no_bash_bin
                         .to_str()
@@ -295,6 +305,7 @@ impl RealSshFixture {
         let mut fixture = Self {
             _tree: tree,
             root,
+            remote_home,
             client_config,
             ssh_wrapper,
             daemon: Some(daemon),
@@ -323,19 +334,21 @@ impl RealSshFixture {
                 "ControlMaster=no",
                 "--",
                 BASH_HOST,
-                "true",
+                "printf '%s' \"$HOME\"",
             ])
             .output()
             .map_err(|error| format!("cannot execute SSH login probe: {error}"))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
+        if !output.status.success() {
+            return Err(format!(
                 "SSH login probe exited {:?}: {}",
                 output.status.code(),
                 String::from_utf8_lossy(&output.stderr).trim()
-            ))
+            ));
         }
+        if output.stdout != config_path(&self.remote_home)?.as_bytes() {
+            return Err("SSH login probe did not report the fixture home".to_owned());
+        }
+        Ok(())
     }
 
     fn bridge(&self) -> Result<(TempDir, RuntimePaths, Arc<SshRunner>, RemoteBridge), String> {
@@ -463,7 +476,6 @@ async fn real_localhost_sshd_covers_transport_shell_files_mutation_and_cancellat
             .expect("required real SSH Job integration needs the helper fixture");
     }
     let (runtime_base, runtime, runner, bridge) = fixture.bridge().expect("build real SSH bridge");
-    #[cfg(any(feature = "antigravity", feature = "claude-code"))]
     let bridge = Arc::new(bridge);
     let root = config_path(&fixture.root).unwrap().to_owned();
     let seed_path = format!("{root}/seed.txt");
@@ -850,6 +862,16 @@ async fn real_localhost_sshd_covers_transport_shell_files_mutation_and_cancellat
     if helper_fixture.is_some() {
         verify_claude_code_tools(Arc::clone(&bridge), &root).await;
     }
+    verify_remote_skills_and_mcp(&bridge, &root, &fixture.remote_home).await;
+    {
+        #[cfg(not(any(feature = "antigravity", feature = "claude-code")))]
+        let tools = codex_ssh_bridge::mcp::tools::RemoteMcpTools::new(Arc::clone(&bridge));
+        #[cfg(feature = "antigravity")]
+        let tools = codex_ssh_bridge::mcp::tools::AntigravityMcpTools::new(Arc::clone(&bridge));
+        #[cfg(feature = "claude-code")]
+        let tools = codex_ssh_bridge::mcp::tools::ClaudeCodeMcpTools::new(Arc::clone(&bridge));
+        verify_remote_mcp_wire(&tools, &root).await;
+    }
     verify_port_forward_lifecycle(&bridge).await;
     drop(bridge);
     drop(runner);
@@ -955,6 +977,582 @@ async fn real_localhost_sshd_covers_transport_shell_files_mutation_and_cancellat
     }
     fixture.shutdown().expect("stop isolated sshd");
     assert!(!same_process_exists(cancelled_remote_pid));
+}
+
+const MOCK_MCP_SECRET: &str = "TOP_SECRET_REMOTE_ONLY";
+const MOCK_MCP_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+const MOCK_MCP_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+
+label = None
+pending = {}
+stdout_lock = threading.Lock()
+
+
+def send(message):
+    with stdout_lock:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", **message}) + "\r\n")
+        sys.stdout.flush()
+
+
+def result(request_id, value):
+    send({"id": request_id, "result": value})
+
+
+def text_result(text):
+    return {"content": [{"type": "text", "text": text}]}
+
+
+def structured_result(value):
+    return {**text_result(json.dumps(value)), "structuredContent": value}
+
+
+def tool(name, properties=None):
+    properties = properties or {}
+    return {
+        "name": name,
+        "description": "Mock fixture tool " + name,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": list(properties),
+            "additionalProperties": False,
+        },
+    }
+
+
+tools = [
+    tool("open_session", {"label": {"type": "string"}}),
+    tool("read_session"),
+    tool("check_env"),
+    tool("read_file", {"path": {"type": "string"}}),
+    tool("emit_big_output", {"size_bytes": {"type": "integer"}}),
+    tool("emit_image"),
+    tool("slow_op", {"ms": {"type": "integer"}}),
+    tool("crash_now"),
+    *[tool(f"fixture_tool_{index:02}") for index in range(18)],
+]
+pages = {
+    None: {"tools": tools[:8], "nextCursor": "page-2"},
+    "page-2": {"tools": tools[8:17], "nextCursor": "page-3"},
+    "page-3": {"tools": tools[17:]},
+}
+
+
+def slow_result(request_id, ms, cancelled):
+    for remaining in range(ms, 0, -25):
+        if cancelled.wait(min(remaining, 25) / 1000):
+            return
+    result(request_id, text_result("done"))
+
+
+def call(request_id, params):
+    global label
+
+    name = params["name"]
+    args = params.get("arguments", {})
+    print(f"mock tool called: {name}", file=sys.stderr, flush=True)
+    send({"method": "notifications/progress", "params": {"progressToken": "mock", "progress": 1}})
+    if name == "open_session":
+        send({"id": "mock-ping", "method": "ping"})
+        reply = json.loads(sys.stdin.readline())
+        if reply.get("id") != "mock-ping" or reply.get("result") != {}:
+            raise RuntimeError("bridge did not acknowledge server ping")
+        label = args["label"]
+    if name in ("open_session", "read_session"):
+        return structured_result({"pid": os.getpid(), "label": label})
+    if name == "check_env":
+        secret = b"TOP_SECRET_REMOTE_ONLY"
+        return structured_result({
+            "secret_present": os.environ.get("SECRET_TOKEN") == secret.decode(),
+            "secret_in_cmdline": secret in Path("/proc/self/cmdline").read_bytes(),
+        })
+    if name == "read_file":
+        return text_result(Path(args["path"]).read_text(encoding="utf-8"))
+    if name == "emit_big_output":
+        return text_result("x" * args["size_bytes"])
+    if name == "emit_image":
+        return {"content": [{"type": "image", "data": os.environ["FIXTURE_PNG"], "mimeType": "image/png"}]}
+    if name == "slow_op":
+        cancelled = threading.Event()
+        pending[request_id] = cancelled
+        threading.Thread(target=slow_result, args=(request_id, args["ms"], cancelled), daemon=True).start()
+        return None
+    if name == "crash_now":
+        print("FATAL_MOCK_CRASH", file=sys.stderr, flush=True)
+        os._exit(1)
+    return text_result(name)
+
+
+Path(__file__).with_name("mock-rea-started").touch()
+print("mock startup log\n" * 6144, file=sys.stderr, flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    request_id = request.get("id")
+    params = request.get("params", {})
+    match request.get("method"):
+        case "initialize":
+            result(request_id, {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock-rea", "version": "1.0"},
+                "instructions": "Mock REA remote instructions",
+            })
+        case "tools/list":
+            result(request_id, pages[params.get("cursor")])
+        case "tools/call":
+            output = call(request_id, params)
+            if output is not None:
+                result(request_id, output)
+        case "notifications/cancelled":
+            cancellation = pending.pop(params["requestId"], None)
+            if cancellation is not None:
+                cancellation.set()
+"#;
+
+async fn verify_remote_skills_and_mcp(bridge: &RemoteBridge, root: &str, remote_home: &Path) {
+    let cwd = format!("{root}/mcp-project");
+    let root_path = Path::new(root);
+    let write_skill = |dir: &Path, frontmatter: &str| {
+        fs::create_dir_all(dir).expect("create fixture skill directory");
+        fs::write(dir.join("SKILL.md"), frontmatter).expect("write fixture skill");
+    };
+    let claude_skills = remote_home.join(".claude/skills");
+    write_skill(
+        &claude_skills.join("user-skill"),
+        "\u{feff}---\r\nname: user-skill\r\ndescription: >-\r\n  User skill with\r\n  a folded description\r\n---\r\n",
+    );
+    symlink("/nonexistent/path", claude_skills.join("broken-link")).unwrap();
+    fs::create_dir(claude_skills.join("cycle-dir")).unwrap();
+    symlink("..", claude_skills.join("cycle-dir/loop")).unwrap();
+
+    let codex_skills = remote_home.join(".codex/skills");
+    let external_skill = root_path.join("external-skill");
+    write_skill(
+        &external_skill,
+        "---\nname: linked-skill\ndescription: Link details: exact match\n---\n",
+    );
+    fs::create_dir_all(&codex_skills).unwrap();
+    symlink(external_skill, codex_skills.join("linked-skill")).unwrap();
+    write_skill(
+        &Path::new(&cwd).join(".claude/skills/user-skill"),
+        "---\nname: user-skill\ndescription: Project override\n---\n",
+    );
+
+    let script = root_path.join("mock-rea-mcp");
+    fs::write(&script, MOCK_MCP_SCRIPT).unwrap();
+    set_mode(&script, 0o700).unwrap();
+    let script = config_path(&script).unwrap();
+    fs::write(
+        remote_home.join(".codex/config.toml"),
+        format!(
+            r#"
+[mcp_servers.mock-rea]
+command = {script}
+args = ["fixture-arg"]
+env = {{ SECRET_TOKEN = "{MOCK_MCP_SECRET}", FIXTURE_PNG = "{MOCK_MCP_PNG}" }}
+startup_timeout_sec = 30
+tool_timeout_sec = 60
+
+[mcp_servers.disabled-one]
+enabled = false
+command = {script}
+
+[mcp_servers.self-loop]
+command = "/usr/local/bin/codex-ssh-bridge"
+args = ["mcp"]
+
+[mcp_servers.http-only]
+url = "http://127.0.0.1:9999/mcp"
+"#,
+            script = json!(script),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        Path::new(&cwd).join(".mcp.json"),
+        json!({"mcpServers": {"project-rea": {"command": script}}}).to_string(),
+    )
+    .unwrap();
+
+    let skills = |cwd, query| {
+        bridge.skills(
+            RemoteSkillsRequest {
+                host: BASH_HOST.to_owned(),
+                cwd,
+                query,
+                max_skills: None,
+            },
+            CancellationToken::new(),
+        )
+    };
+    let user = skills(None, Some("FOLDED DESCRIPTION".to_owned()))
+        .await
+        .expect("query the BOM and CRLF user skill description");
+    assert_eq!(user.skills.len(), 1);
+    assert_eq!(user.skills[0].name, "user-skill");
+    assert_eq!(user.skills[0].source, "user");
+    assert_eq!(
+        user.skills[0].description,
+        "User skill with a folded description"
+    );
+
+    let project = skills(Some(cwd.clone()), None)
+        .await
+        .expect("discover skills with broken and cyclic symlinks");
+    assert_eq!(project.skills.len(), 2);
+    let overridden = project
+        .skills
+        .iter()
+        .find(|skill| skill.name == "user-skill")
+        .unwrap();
+    assert_eq!(overridden.source, "project");
+    assert_eq!(overridden.description, "Project override");
+    assert_eq!(
+        overridden.path,
+        format!("{cwd}/.claude/skills/user-skill/SKILL.md")
+    );
+    let linked = skills(Some(cwd.clone()), Some("LINK DETAILS: EXACT".to_owned()))
+        .await
+        .expect("query the symlinked skill's unquoted description");
+    assert_eq!(linked.skills.len(), 1);
+    assert_eq!(linked.skills[0].name, "linked-skill");
+    assert_eq!(linked.skills[0].description, "Link details: exact match");
+
+    let list = |cwd, server: Option<&str>, tools| {
+        bridge.mcp_list(
+            RemoteMcpListRequest {
+                host: BASH_HOST.to_owned(),
+                cwd,
+                server: server.map(str::to_owned),
+                query: None,
+                tools,
+                refresh: false,
+            },
+            CancellationToken::new(),
+        )
+    };
+    let inventory = list(Some(cwd), None, None)
+        .await
+        .expect("discover host and project MCP configs over SSH");
+    let RemoteMcpListOutput::Servers { servers, .. } = inventory.output else {
+        panic!("inventory must return servers");
+    };
+    assert_eq!(servers.len(), 3);
+    let mock = servers
+        .iter()
+        .find(|server| server.name == "mock-rea")
+        .unwrap();
+    assert_eq!(serde_json::to_value(mock.transport).unwrap(), "stdio");
+    assert!(mock.supported);
+    assert_eq!(mock.state, "stopped");
+    let http = servers
+        .iter()
+        .find(|server| server.name == "http-only")
+        .unwrap();
+    assert_eq!(serde_json::to_value(http.transport).unwrap(), "http");
+    assert!(!http.supported);
+    assert!(servers.iter().any(|server| server.name == "project-rea"));
+    assert!(!root_path.join("mock-rea-started").exists());
+
+    let catalog = list(None, Some("mock-rea"), None)
+        .await
+        .expect("lazily start and list the mock MCP server");
+    let RemoteMcpListOutput::Tools {
+        instructions,
+        total_tools,
+        tools,
+        ..
+    } = catalog.output
+    else {
+        panic!("server list must return its tool catalog");
+    };
+    assert_eq!(
+        instructions.as_deref(),
+        Some("Mock REA remote instructions")
+    );
+    assert!(total_tools >= 25);
+    assert_eq!(tools.len(), total_tools);
+    assert!(tools.iter().any(|tool| tool.name == "fixture_tool_17"));
+    assert!(root_path.join("mock-rea-started").is_file());
+
+    let call = |tool: &str, arguments, timeout_ms| {
+        bridge.mcp_call(
+            RemoteMcpCallRequest {
+                host: BASH_HOST.to_owned(),
+                server: "mock-rea".to_owned(),
+                tool: tool.to_owned(),
+                arguments,
+                cwd: None,
+                timeout_ms,
+            },
+            CancellationToken::new(),
+        )
+    };
+    let opened = call(
+        "open_session",
+        Some(json!({"label": "first session"})),
+        None,
+    )
+    .await
+    .expect("open session and answer the server's ping");
+    let opened = opened
+        .structured_content
+        .expect("open_session PID and label");
+    let pid = u32::try_from(opened["pid"].as_u64().unwrap()).unwrap();
+    assert_eq!(opened["label"], "first session");
+    assert!(process_exists(pid));
+    let persisted = call("read_session", None, None)
+        .await
+        .expect("read state in the same server process");
+    assert_eq!(persisted.structured_content.as_ref(), Some(&opened));
+
+    let env = call("check_env", None, None)
+        .await
+        .expect("inspect mock process environment");
+    assert_eq!(
+        env.structured_content,
+        Some(json!({"secret_present": true, "secret_in_cmdline": false})),
+    );
+
+    let path = format!("{root}/mcp-buffered.txt");
+    let body = "edit cache barrier\nremote file contents\n";
+    bridge
+        .write(
+            WriteRequest {
+                host: BASH_HOST.to_owned(),
+                path: path.clone(),
+                content: body.to_owned(),
+                encoding: WriteEncoding::Utf8,
+                mode: WriteMode::Create,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("buffer a new remote file");
+    assert!(!Path::new(&path).exists(), "the edit must start buffered");
+    let file = call("read_file", Some(json!({"path": path})), None)
+        .await
+        .expect("MCP call must flush the buffered edit before reading");
+    assert_eq!(file.text, body);
+
+    let timed_out = call("slow_op", Some(json!({"ms": 2_000})), Some(300))
+        .await
+        .expect_err("slow tool must time out");
+    assert_eq!(timed_out.code, ErrorCode::CommandTimeout);
+    let after_timeout = call("read_session", None, None)
+        .await
+        .expect("tool timeout must preserve the remote MCP session");
+    assert_eq!(after_timeout.structured_content.as_ref(), Some(&opened));
+
+    let crash = call("crash_now", None, None)
+        .await
+        .expect_err("crash must fail the interrupted call");
+    assert!(crash.message.contains("FATAL_MOCK_CRASH"), "{crash:?}");
+    let restarted = call("open_session", Some(json!({"label": "after crash"})), None)
+        .await
+        .expect("an explicit call after a crash must start a fresh server");
+    let restarted = restarted
+        .structured_content
+        .expect("restarted PID and label");
+    let restarted_pid = u32::try_from(restarted["pid"].as_u64().unwrap()).unwrap();
+    assert_ne!(restarted_pid, pid);
+    assert_eq!(restarted["label"], "after crash");
+
+    let http_error = bridge
+        .mcp_call(
+            RemoteMcpCallRequest {
+                host: BASH_HOST.to_owned(),
+                server: "http-only".to_owned(),
+                tool: "anything".to_owned(),
+                arguments: None,
+                cwd: None,
+                timeout_ms: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("HTTP MCP must report unsupported proxying");
+    assert_eq!(http_error.code, ErrorCode::InvalidArgument);
+    assert!(http_error.message.contains("remote_forward_port"));
+
+    let close = || {
+        bridge.mcp_close(
+            RemoteMcpCloseRequest {
+                host: BASH_HOST.to_owned(),
+                server: Some("mock-rea".to_owned()),
+            },
+            CancellationToken::new(),
+        )
+    };
+    assert_eq!(
+        close().await.expect("close remote session").closed,
+        ["mock-rea"]
+    );
+    assert!(
+        close()
+            .await
+            .expect("close is idempotent")
+            .closed
+            .is_empty()
+    );
+    wait_process_absent(restarted_pid, Duration::from_secs(2))
+        .expect("closing the MCP session must stop its remote process");
+}
+
+async fn verify_remote_mcp_wire(tools: &impl ToolService, root: &str) {
+    let call = |name: &str, arguments| {
+        tools.call(
+            name.to_owned(),
+            arguments,
+            ToolCallContext {
+                cancel: CancellationToken::new(),
+                wire_budget: WireBudget {
+                    result_bytes: 16_384,
+                    compact_fallback_bytes: 4_096,
+                },
+            },
+        )
+    };
+    let inventory = call(
+        "remote_mcp_list",
+        json!({"host": BASH_HOST, "cwd": format!("{root}/mcp-project")}),
+    )
+    .await;
+    assert!(!inventory.is_error, "{inventory:?}");
+    let wire = serde_json::to_value(&inventory).unwrap();
+    assert!(!wire["content"].to_string().contains(MOCK_MCP_SECRET));
+    assert!(
+        !wire["structuredContent"]
+            .to_string()
+            .contains(MOCK_MCP_SECRET)
+    );
+    assert!(
+        inventory.structured_content["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|server| server["name"] == "project-rea"),
+    );
+    let user_inventory = call("remote_mcp_list", json!({"host": BASH_HOST})).await;
+    assert!(!user_inventory.is_error, "{user_inventory:?}");
+    assert!(
+        user_inventory.structured_content["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|server| server["name"] != "project-rea"),
+        "project MCP config must only be included with its cwd",
+    );
+
+    let catalog = call(
+        "remote_mcp_list",
+        json!({"host": BASH_HOST, "server": "mock-rea"}),
+    )
+    .await;
+    assert!(!catalog.is_error, "{catalog:?}");
+    let content = serde_json::to_value(&catalog.content).unwrap().to_string();
+    assert!(!content.contains("inputSchema"));
+    assert!(
+        catalog.structured_content["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| {
+                tool.get("inputSchema").is_none() && tool.get("input_schema").is_none()
+            })
+    );
+    let schemas = call(
+        "remote_mcp_list",
+        json!({"host": BASH_HOST, "server": "mock-rea", "tools": ["open_session", "missing_tool"]}),
+    )
+    .await;
+    assert!(!schemas.is_error, "{schemas:?}");
+    let fetched = schemas.structured_content["tools"].as_array().unwrap();
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0]["name"], "open_session");
+    assert_eq!(
+        fetched[0]["input_schema"],
+        json!({
+            "type": "object",
+            "properties": {"label": {"type": "string"}},
+            "required": ["label"],
+            "additionalProperties": false,
+        }),
+    );
+    assert_eq!(
+        schemas.structured_content["missing_tools"],
+        json!(["missing_tool"])
+    );
+
+    let image = call(
+        "remote_mcp_call",
+        json!({"host": BASH_HOST, "server": "mock-rea", "tool": "emit_image"}),
+    )
+    .await;
+    assert!(!image.is_error, "{image:?}");
+    assert!(image.content.iter().any(|block| matches!(
+        block,
+        Content::Image(image) if image.mime_type == "image/png" && image.data == MOCK_MCP_PNG
+    )));
+
+    let size = 200 * 1024;
+    let output = call(
+        "remote_mcp_call",
+        json!({
+            "host": BASH_HOST,
+            "server": "mock-rea",
+            "tool": "emit_big_output",
+            "arguments": {"size_bytes": size},
+        }),
+    )
+    .await;
+    assert!(!output.is_error, "{output:?}");
+    assert_eq!(output.structured_content["truncated"], true);
+    let output_ref = output.structured_content["output_ref"]
+        .as_str()
+        .expect("large MCP tool output must provide an output_ref");
+    let mut retained = String::new();
+    let mut offset = 0;
+    loop {
+        let page = call(
+            "remote_output_read",
+            json!({"output_ref": output_ref, "stream": "stdout", "offset": offset, "max_bytes": 4096}),
+        )
+        .await;
+        assert!(!page.is_error, "{page:?}");
+        let page = page.structured_content;
+        retained.push_str(page["output"].as_str().expect("retained output page"));
+        let next = page["next_offset"]
+            .as_u64()
+            .expect("retained output next offset");
+        assert!(
+            next > offset && next <= size,
+            "invalid retained output offset: {page:?}"
+        );
+        if page["eof"] == true {
+            assert_eq!(next, size);
+            break;
+        }
+        offset = next;
+    }
+    assert!(
+        retained == "x".repeat(size as usize),
+        "retained output must match the full MCP result"
+    );
+
+    let closed = call(
+        "remote_mcp_close",
+        json!({"host": BASH_HOST, "server": "mock-rea"}),
+    )
+    .await;
+    assert!(!closed.is_error, "{closed:?}");
+    assert_eq!(closed.structured_content["closed"], json!(["mock-rea"]));
 }
 
 #[cfg(feature = "antigravity")]
