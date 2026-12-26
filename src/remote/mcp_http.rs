@@ -2359,7 +2359,7 @@ impl<R: AsyncBufRead + Unpin> AsyncRead for BodyKind<R> {
             Self::Empty => Poll::Ready(Ok(())),
             Self::Bounded(take) => {
                 let before = buf.filled().len();
-                match Pin::new(take).poll_read(cx, buf) {
+                match Pin::new(&mut *take).poll_read(cx, buf) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
                     Poll::Ready(Ok(())) => {
@@ -2424,6 +2424,7 @@ impl HttpBody {
     }
 }
 
+#[derive(Debug)]
 enum HeaderBlockError {
     EmptyEof,
     Io,
@@ -3200,7 +3201,7 @@ mod tests {
     }
 
     fn write_chunk(out: &mut Vec<u8>, data: &str) {
-        let _ = write!(out, "{:x}\r\n{data}\r\n", data.len());
+        out.extend_from_slice(format!("{:x}\r\n{data}\r\n", data.len()).as_bytes());
     }
 
     #[test]

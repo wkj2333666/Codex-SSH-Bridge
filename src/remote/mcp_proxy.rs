@@ -1728,7 +1728,7 @@ impl RemoteMcpManager {
                 manager.slots.get(&key).and_then(|slot| {
                     let was_live = slot.session.as_ref().map_or_else(
                         || slot.backend.as_ref().is_some_and(SessionBackend::live),
-                        Session::mark_expired,
+                        |session| session.mark_expired(),
                     );
                     slot.backend
                         .as_ref()
