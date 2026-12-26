@@ -274,9 +274,17 @@ mod tests {
     #[test]
     fn definitions_expose_the_claude_code_surface() {
         let tools = definitions();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 26);
         assert!(tools.iter().all(|tool| tool.name.starts_with("remote_")));
         assert!(!tools.iter().any(|tool| tool.name == "remote_apply_patch"));
+        for name in [
+            "remote_skills",
+            "remote_mcp_list",
+            "remote_mcp_call",
+            "remote_mcp_close",
+        ] {
+            assert!(tools.iter().any(|tool| tool.name == name), "missing {name}");
+        }
 
         let tool = |name: &str| tools.iter().find(|tool| tool.name == name).unwrap();
         assert_eq!(

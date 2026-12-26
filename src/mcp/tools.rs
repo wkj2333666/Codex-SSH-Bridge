@@ -9,7 +9,8 @@ use crate::remote::{
     ApplyPatchRequest, CloseForwardRequest, DiscardEditsRequest, EditStatusRequest,
     ForwardPortRequest, ListRequest, OutputReadRequest, ReadRequest, RemoteBridge,
     RemoteJobIdRequest, RemoteJobListRequest, RemoteJobLogsRequest, RemoteJobStartRequest,
-    RemoteRunRequest, RunShell, RunStdin, SearchRequest, StatRequest, SyncEditsRequest,
+    RemoteMcpCallRequest, RemoteMcpCloseRequest, RemoteMcpListRequest, RemoteRunRequest,
+    RemoteSkillsRequest, RunShell, RunStdin, SearchRequest, StatRequest, SyncEditsRequest,
     ViewImageRequest, WriteEncoding, WriteMode, WriteRequest,
 };
 
@@ -58,6 +59,22 @@ impl ToolService for RemoteMcpTools {
                 ParsedToolArguments::Hosts(_) => {
                     let result = bridge.hosts().await;
                     super::render::hosts(bridge, result, wire_budget, cancel).await
+                }
+                ParsedToolArguments::Skills(arguments) => {
+                    let result = bridge.skills(arguments, cancel.clone()).await;
+                    super::render::remote_skills(bridge, result, wire_budget, cancel).await
+                }
+                ParsedToolArguments::McpList(arguments) => {
+                    let result = bridge.mcp_list(arguments, cancel.clone()).await;
+                    super::render::remote_mcp_list(bridge, result, wire_budget, cancel).await
+                }
+                ParsedToolArguments::McpCall(arguments) => {
+                    let result = bridge.mcp_call(arguments, cancel.clone()).await;
+                    super::render::remote_mcp_call(bridge, result, wire_budget, cancel).await
+                }
+                ParsedToolArguments::McpClose(arguments) => {
+                    let result = bridge.mcp_close(arguments, cancel).await;
+                    super::render::remote_mcp_close(result, wire_budget)
                 }
                 ParsedToolArguments::ForwardPort(arguments) => {
                     let result = bridge.forward_port(arguments, cancel).await;
@@ -346,6 +363,65 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
             "List SSH aliases discovered from local OpenSSH configuration and cached context without probing or making network connections. All returned paths are remote.",
             object(json!({}), &[]),
             annotations(true, false, true, false),
+        ),
+        definition(
+            "remote_skills",
+            "List remote skills",
+            "Discover installed skills on one SSH host. Include an absolute cwd to discover project skills. Query matches skill names and descriptions case-insensitively. Use remote_read on the returned SKILL.md path.",
+            object(
+                json!({
+                    "host": host_schema(),
+                    "cwd": path_schema(),
+                    "query": string_schema(1, 256),
+                    "max_skills": {"type":"integer", "minimum":1, "maximum":512, "default":128}
+                }),
+                &["host"],
+            ),
+            annotations(true, false, true, true),
+        ),
+        definition(
+            "remote_mcp_list",
+            "Discover remote MCP servers and tools",
+            "List MCP servers configured on one SSH host without starting them. Specify server to list its tools. With a server, query filters names and descriptions case-insensitively, tools selects exact names for full schemas, and refresh fetches the current catalog.",
+            object(
+                json!({
+                    "host": host_schema(),
+                    "cwd": path_schema(),
+                    "server": string_schema(1, 128),
+                    "query": string_schema(1, 256),
+                    "tools": {"type":"array", "minItems":1, "maxItems":32, "items":string_schema(1, 256)},
+                    "refresh": {"type":"boolean", "default":false}
+                }),
+                &["host"],
+            ),
+            annotations(true, false, true, true),
+        ),
+        definition(
+            "remote_mcp_call",
+            "Call a remote MCP tool",
+            "Invoke a tool on a persistent stdio MCP server on one SSH host. Use remote_mcp_list to discover its input schema. The optional timeout overrides the server's tool timeout.",
+            object(
+                json!({
+                    "host": host_schema(),
+                    "server": string_schema(1, 128),
+                    "tool": string_schema(1, 256),
+                    "arguments": {"type":"object"},
+                    "cwd": path_schema(),
+                    "timeout_ms": {"type":"integer", "minimum":1, "maximum":3_600_000}
+                }),
+                &["host", "server", "tool"],
+            ),
+            annotations(false, true, false, true),
+        ),
+        definition(
+            "remote_mcp_close",
+            "Close remote MCP sessions",
+            "Close the active session for one server on an SSH host. Omit server to close all active MCP sessions on that host.",
+            object(
+                json!({"host": host_schema(), "server": string_schema(1, 128)}),
+                &["host"],
+            ),
+            annotations(false, true, true, true),
         ),
         definition(
             "remote_list",
@@ -921,6 +997,10 @@ enum ToolWriteMode {
 #[derive(Debug)]
 enum ParsedToolArguments {
     Hosts(HostsArgs),
+    Skills(RemoteSkillsRequest),
+    McpList(RemoteMcpListRequest),
+    McpCall(RemoteMcpCallRequest),
+    McpClose(RemoteMcpCloseRequest),
     ForwardPort(ForwardPortRequest),
     ListForwards(HostsArgs),
     CloseForward(CloseForwardRequest),
@@ -960,6 +1040,10 @@ fn parse_tool_arguments(
     }
     let parsed = match name {
         "remote_hosts" => deserialize(arguments).map(ParsedToolArguments::Hosts),
+        "remote_skills" => deserialize_non_null(arguments).map(ParsedToolArguments::Skills),
+        "remote_mcp_list" => deserialize_non_null(arguments).map(ParsedToolArguments::McpList),
+        "remote_mcp_call" => deserialize_non_null(arguments).map(ParsedToolArguments::McpCall),
+        "remote_mcp_close" => deserialize_non_null(arguments).map(ParsedToolArguments::McpClose),
         "remote_forward_port" => deserialize(arguments).map(ParsedToolArguments::ForwardPort),
         "remote_list_forwards" => deserialize(arguments).map(ParsedToolArguments::ListForwards),
         "remote_close_forward" => deserialize(arguments).map(ParsedToolArguments::CloseForward),
@@ -993,12 +1077,78 @@ fn deserialize<T: for<'de> Deserialize<'de>>(arguments: Value) -> Result<T, ()> 
     serde_json::from_value(arguments).map_err(|_| ())
 }
 
+fn deserialize_non_null<T: for<'de> Deserialize<'de>>(arguments: Value) -> Result<T, ()> {
+    if arguments
+        .as_object()
+        .is_some_and(|fields| fields.values().any(Value::is_null))
+    {
+        return Err(());
+    }
+    deserialize(arguments)
+}
+
 fn validate_parsed_arguments(
     arguments: &ParsedToolArguments,
 ) -> Result<(), ArgumentValidationCategory> {
     use ArgumentValidationCategory::Constraint;
     match arguments {
         ParsedToolArguments::Hosts(_) | ParsedToolArguments::ListForwards(_) => Ok(()),
+        ParsedToolArguments::Skills(arguments) => {
+            validate_host(&arguments.host)?;
+            validate_optional_cwd(arguments.cwd.as_deref())?;
+            if let Some(query) = &arguments.query {
+                validate_mcp_filter(query)?;
+            }
+            validate_optional_range(arguments.max_skills, 1, 512)
+        }
+        ParsedToolArguments::McpList(arguments) => {
+            validate_host(&arguments.host)?;
+            validate_optional_cwd(arguments.cwd.as_deref())?;
+            let Some(server) = &arguments.server else {
+                return if arguments.query.is_some()
+                    || arguments.tools.is_some()
+                    || arguments.refresh
+                {
+                    Err(Constraint)
+                } else {
+                    Ok(())
+                };
+            };
+            validate_mcp_name(server, 128)?;
+            if let Some(query) = &arguments.query {
+                validate_mcp_filter(query)?;
+            }
+            if let Some(tools) = &arguments.tools {
+                if !(1..=32).contains(&tools.len()) {
+                    return Err(Constraint);
+                }
+                tools
+                    .iter()
+                    .try_for_each(|tool| validate_mcp_filter(tool))?;
+            }
+            Ok(())
+        }
+        ParsedToolArguments::McpCall(arguments) => {
+            validate_host(&arguments.host)?;
+            validate_mcp_name(&arguments.server, 128)?;
+            validate_mcp_name(&arguments.tool, 256)?;
+            if arguments
+                .arguments
+                .as_ref()
+                .is_some_and(|value| !value.is_object())
+            {
+                return Err(Constraint);
+            }
+            validate_optional_cwd(arguments.cwd.as_deref())?;
+            validate_optional_range(arguments.timeout_ms, 1, 3_600_000)
+        }
+        ParsedToolArguments::McpClose(arguments) => {
+            validate_host(&arguments.host)?;
+            if let Some(server) = &arguments.server {
+                validate_mcp_name(server, 128)?;
+            }
+            Ok(())
+        }
         ParsedToolArguments::ForwardPort(arguments) => {
             validate_host(&arguments.host)?;
             if arguments.remote_port == 0 || arguments.local_port == Some(0) {
@@ -1155,6 +1305,30 @@ fn validate_path(path: &str) -> Result<(), ArgumentValidationCategory> {
     }
 }
 
+fn validate_optional_cwd(cwd: Option<&str>) -> Result<(), ArgumentValidationCategory> {
+    if let Some(cwd) = cwd {
+        validate_path(cwd)?;
+        if cwd.contains('\0') {
+            return Err(ArgumentValidationCategory::Constraint);
+        }
+    }
+    Ok(())
+}
+
+fn validate_mcp_filter(value: &str) -> Result<(), ArgumentValidationCategory> {
+    if value.contains('\0') {
+        return Err(ArgumentValidationCategory::Constraint);
+    }
+    validate_chars(value, 1, 256)
+}
+
+fn validate_mcp_name(value: &str, maximum: usize) -> Result<(), ArgumentValidationCategory> {
+    if value.chars().any(char::is_control) {
+        return Err(ArgumentValidationCategory::Constraint);
+    }
+    validate_chars(value, 1, maximum)
+}
+
 fn validate_chars(
     value: &str,
     minimum: usize,
@@ -1215,7 +1389,7 @@ fn invalid_arguments(_: &str, _: ArgumentValidationCategory) -> CallToolResult {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::parse_tool_arguments;
+    use super::{host_schema, parse_tool_arguments, path_schema, tool_definitions};
 
     fn assert_valid(name: &str, arguments: Value) {
         assert!(
@@ -1228,6 +1402,198 @@ mod tests {
         let result = parse_tool_arguments(name, arguments);
         assert!(result.is_err(), "{name} accepted invalid arguments");
         assert!(result.err().unwrap().is_error);
+    }
+
+    #[test]
+    fn remote_skills_and_mcp_have_closed_schemas_and_annotations() {
+        let definitions = tool_definitions();
+        assert_eq!(definitions.len(), 26);
+        for (name, required, properties, hints) in [
+            (
+                "remote_skills",
+                json!(["host"]),
+                json!({
+                    "host":host_schema(), "cwd":path_schema(),
+                    "query":{"type":"string", "minLength":1, "maxLength":256},
+                    "max_skills":{"type":"integer", "minimum":1, "maximum":512, "default":128}
+                }),
+                (true, false, true, true),
+            ),
+            (
+                "remote_mcp_list",
+                json!(["host"]),
+                json!({
+                    "host":host_schema(), "cwd":path_schema(),
+                    "server":{"type":"string", "minLength":1, "maxLength":128},
+                    "query":{"type":"string", "minLength":1, "maxLength":256},
+                    "tools":{"type":"array", "minItems":1, "maxItems":32,
+                             "items":{"type":"string", "minLength":1, "maxLength":256}},
+                    "refresh":{"type":"boolean", "default":false}
+                }),
+                (true, false, true, true),
+            ),
+            (
+                "remote_mcp_call",
+                json!(["host", "server", "tool"]),
+                json!({
+                    "host":host_schema(), "cwd":path_schema(),
+                    "server":{"type":"string", "minLength":1, "maxLength":128},
+                    "tool":{"type":"string", "minLength":1, "maxLength":256},
+                    "arguments":{"type":"object"},
+                    "timeout_ms":{"type":"integer", "minimum":1, "maximum":3_600_000}
+                }),
+                (false, true, false, true),
+            ),
+            (
+                "remote_mcp_close",
+                json!(["host"]),
+                json!({
+                    "host":host_schema(),
+                    "server":{"type":"string", "minLength":1, "maxLength":128}
+                }),
+                (false, true, true, true),
+            ),
+        ] {
+            let definition = definitions.iter().find(|tool| tool.name == name).unwrap();
+            assert_eq!(
+                definition.input_schema,
+                json!({
+                    "type":"object", "additionalProperties":false, "required":required, "properties":properties
+                }),
+                "{name}"
+            );
+            let annotations = definition.annotations;
+            assert_eq!(
+                (
+                    annotations.read_only_hint,
+                    annotations.destructive_hint,
+                    annotations.idempotent_hint,
+                    annotations.open_world_hint
+                ),
+                hints,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_skills_and_mcp_require_known_fields_and_a_valid_host() {
+        for (name, valid) in [
+            ("remote_skills", json!({"host":"dev"})),
+            ("remote_mcp_list", json!({"host":"dev"})),
+            (
+                "remote_mcp_call",
+                json!({"host":"dev", "server":"svc", "tool":"inspect"}),
+            ),
+            ("remote_mcp_close", json!({"host":"dev"})),
+        ] {
+            assert_valid(name, valid.clone());
+            let mut missing_host = valid.clone();
+            missing_host.as_object_mut().unwrap().remove("host");
+            assert_invalid(name, missing_host);
+            let mut bad_host = valid.clone();
+            bad_host["host"] = json!("-dev");
+            assert_invalid(name, bad_host);
+            let mut unknown = valid;
+            unknown["extra"] = json!(true);
+            assert_invalid(name, unknown);
+        }
+    }
+
+    #[test]
+    fn remote_skills_and_mcp_validate_bounds_and_field_combinations() {
+        for (name, valid, invalid_fields) in [
+            (
+                "remote_skills",
+                json!({"host":"dev", "cwd":"/project", "query":"q".repeat(256), "max_skills":512}),
+                vec![
+                    ("cwd", json!("project")),
+                    ("cwd", json!("/project\0")),
+                    ("query", json!("")),
+                    ("query", json!("q".repeat(257))),
+                    ("query", json!("a\0b")),
+                    ("max_skills", json!(0)),
+                    ("max_skills", json!(513)),
+                ],
+            ),
+            (
+                "remote_mcp_list",
+                json!({"host":"dev", "cwd":"/project", "server":"s".repeat(128), "query":"q".repeat(256),
+                       "tools":vec!["t".repeat(256); 32], "refresh":true}),
+                vec![
+                    ("cwd", json!("project")),
+                    ("cwd", json!("/project\0")),
+                    ("server", json!("")),
+                    ("server", json!("s".repeat(129))),
+                    ("server", json!("a\nb")),
+                    ("query", json!("")),
+                    ("query", json!("q".repeat(257))),
+                    ("query", json!("a\0b")),
+                    ("tools", json!([])),
+                    ("tools", json!(vec!["tool"; 33])),
+                    ("tools", json!([""])),
+                    ("tools", json!(["t".repeat(257)])),
+                    ("tools", json!(["a\0b"])),
+                    ("refresh", json!("true")),
+                ],
+            ),
+            (
+                "remote_mcp_call",
+                json!({"host":"dev", "cwd":"/project", "server":"s".repeat(128), "tool":"t".repeat(256),
+                       "arguments":{"nested":[null, true]}, "timeout_ms":3_600_000}),
+                vec![
+                    ("cwd", json!("project")),
+                    ("cwd", json!("/project\0")),
+                    ("server", json!("")),
+                    ("server", json!("s".repeat(129))),
+                    ("server", json!("a\0b")),
+                    ("tool", json!("")),
+                    ("tool", json!("t".repeat(257))),
+                    ("tool", json!("a\u{85}b")),
+                    ("arguments", json!("{}")),
+                    ("arguments", json!([])),
+                    ("arguments", Value::Null),
+                    ("timeout_ms", json!(0)),
+                    ("timeout_ms", json!(3_600_001)),
+                    ("timeout_ms", json!("1")),
+                ],
+            ),
+            (
+                "remote_mcp_close",
+                json!({"host":"dev", "server":"s".repeat(128)}),
+                vec![
+                    ("server", json!("")),
+                    ("server", json!("s".repeat(129))),
+                    ("server", json!("a\u{7f}b")),
+                    ("server", Value::Null),
+                ],
+            ),
+        ] {
+            assert_valid(name, valid.clone());
+            for (field, value) in invalid_fields {
+                let mut invalid = valid.clone();
+                invalid[field] = value;
+                assert_invalid(name, invalid);
+            }
+        }
+        assert_valid(
+            "remote_skills",
+            json!({"host":"dev", "query":"q", "max_skills":1}),
+        );
+        assert_valid(
+            "remote_mcp_call",
+            json!({"host":"dev", "server":"s", "tool":"t", "arguments":{}, "timeout_ms":1}),
+        );
+        assert_valid("remote_mcp_list", json!({"host":"dev", "refresh":false}));
+        for args in [
+            json!({"host":"dev", "query":"name"}),
+            json!({"host":"dev", "tools":["name"]}),
+            json!({"host":"dev", "refresh":true}),
+        ] {
+            assert_invalid("remote_mcp_list", args);
+        }
+        assert_invalid("remote_mcp_call", json!({"host":"dev", "tool":"inspect"}));
+        assert_invalid("remote_mcp_call", json!({"host":"dev", "server":"svc"}));
     }
 
     #[test]
