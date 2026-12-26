@@ -974,6 +974,10 @@ fn task8_registry_contains_exactly_the_high_level_remote_tools() {
         names,
         [
             "remote_hosts",
+            "remote_skills",
+            "remote_mcp_list",
+            "remote_mcp_call",
+            "remote_mcp_close",
             "remote_list",
             "remote_stat",
             "remote_search",
@@ -1002,7 +1006,18 @@ fn task8_registry_contains_exactly_the_high_level_remote_tools() {
         assert!(!serialized.contains(forbidden));
     }
     for tool in tools {
-        assert_closed_objects(&tool.input_schema);
+        if tool.name == "remote_mcp_call" {
+            let mut schema = tool.input_schema.clone();
+            let arguments = schema["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("arguments")
+                .expect("remote_mcp_call must expose arguments");
+            assert_eq!(arguments, json!({"type": "object"}));
+            assert_closed_objects(&schema);
+        } else {
+            assert_closed_objects(&tool.input_schema);
+        }
         assert!(
             serde_json::to_value(tool)
                 .unwrap()

@@ -1216,9 +1216,13 @@ impl RemoteMcpManager {
         let mut closed = Vec::new();
         for (key, startup) in slots {
             let _guard = startup.lock().await;
-            let process = self.registry.lock().expect("MCP registry poisoned").slots[&key]
-                .process
-                .clone();
+            let process = self
+                .registry
+                .lock()
+                .expect("MCP registry poisoned")
+                .slots
+                .get(&key)
+                .and_then(|slot| slot.process.clone());
             if let Some(process) = process {
                 if process.io.live() {
                     closed.push(key.1);
@@ -1335,7 +1339,12 @@ async fn launch_remote(
         let transport = bridge.runner.prepare_forward_transport(host, cancel).await?;
         context.physical_root = transport.physical_root().to_owned();
         let child = transport.spawn_command(&command)?;
-        let secrets = server.env.iter().flat_map(|(key, value)| [key.clone(), value.clone()]).collect();
+        let secrets = server
+            .env
+            .values()
+            .filter(|value| value.len() >= 4)
+            .cloned()
+            .collect();
         Ok((
             ProcessLaunch { child, bootstrap: Some(bootstrap), secrets, transport: Some(transport) },
             server.startup_timeout_ms,

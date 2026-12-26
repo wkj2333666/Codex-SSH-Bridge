@@ -73,7 +73,7 @@ impl ToolService for RemoteMcpTools {
                     super::render::remote_mcp_call(bridge, result, wire_budget, cancel).await
                 }
                 ParsedToolArguments::McpClose(arguments) => {
-                    let result = bridge.mcp_close(arguments, cancel).await;
+                    let result = bridge.mcp_close(arguments).await;
                     super::render::remote_mcp_close(result, wire_budget)
                 }
                 ParsedToolArguments::ForwardPort(arguments) => {

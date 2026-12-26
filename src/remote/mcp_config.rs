@@ -399,7 +399,9 @@ fn url_path(url: &str) -> &str {
 }
 
 fn timeout_ms(seconds: Option<f64>, max: f64) -> Option<u64> {
-    seconds.map(|seconds| (seconds.clamp(1.0, max) * 1000.0).round() as u64)
+    seconds
+        .filter(|seconds| seconds.is_finite())
+        .map(|seconds| (seconds.clamp(1.0, max) * 1000.0).round() as u64)
 }
 
 fn field<'a>(bytes: &mut &'a [u8]) -> BridgeResult<&'a [u8]> {

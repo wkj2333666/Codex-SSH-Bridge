@@ -1382,13 +1382,10 @@ url = "http://127.0.0.1:9999/mcp"
     assert!(http_error.message.contains("remote_forward_port"));
 
     let close = || {
-        bridge.mcp_close(
-            RemoteMcpCloseRequest {
-                host: BASH_HOST.to_owned(),
-                server: Some("mock-rea".to_owned()),
-            },
-            CancellationToken::new(),
-        )
+        bridge.mcp_close(RemoteMcpCloseRequest {
+            host: BASH_HOST.to_owned(),
+            server: Some("mock-rea".to_owned()),
+        })
     };
     assert_eq!(
         close().await.expect("close remote session").closed,
