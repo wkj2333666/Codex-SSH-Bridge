@@ -226,18 +226,18 @@ if [ -n "$mcp_shell" ] && [ -x "$mcp_shell" ]; then
     # files use stderr, and the saved protocol descriptor is closed here.
     mcp_shell_base=${mcp_shell##*/}
     case $mcp_shell_base in
-        sh|bash|dash|ash|ksh|mksh|zsh)
-            if mcp_path=$(
-                exec 3>&- 4>&1 1>&2
-                "$mcp_shell" -lc 'printf "%s." "$PATH" >&4' </dev/null
-            ); then
-                case $mcp_path in *.) PATH=${mcp_path%.}; export PATH ;; esac
-            fi
-            ;;
         fish)
             if mcp_path=$(
                 exec 3>&- 4>&1 1>&2
                 "$mcp_shell" -lc 'printf "%s." (string join : -- $PATH) >&4' </dev/null
+            ); then
+                case $mcp_path in *.) PATH=${mcp_path%.}; export PATH ;; esac
+            fi
+            ;;
+        *)
+            if mcp_path=$(
+                exec 3>&- 4>&1 1>&2
+                "$mcp_shell" -lc 'printf "%s." "$PATH" >&4' </dev/null
             ); then
                 case $mcp_path in *.) PATH=${mcp_path%.}; export PATH ;; esac
             fi
