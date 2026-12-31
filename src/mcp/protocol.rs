@@ -16,7 +16,35 @@ pub const MAX_JSON_DEPTH: usize = 64;
 pub const MAX_JSON_NODES: usize = 262_144;
 pub const MAX_JSON_OBJECT_MEMBERS: usize = 131_072;
 pub const MAX_JSON_KEY_BYTES: usize = 1_048_576;
+pub const MAX_REMOTE_MCP_JSON_DEPTH: usize = 96;
+pub const MAX_REMOTE_MCP_JSON_NODES: usize = 2_097_152;
+pub const MAX_REMOTE_MCP_JSON_OBJECT_MEMBERS: usize = 1_048_576;
+pub const MAX_REMOTE_MCP_JSON_KEY_BYTES: usize = 8_388_608;
 pub const MAX_REQUEST_ID_WIRE_BYTES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StrictJsonLimits {
+    pub max_depth: usize,
+    pub max_nodes: usize,
+    pub max_object_members: usize,
+    pub max_key_bytes: usize,
+}
+
+impl StrictJsonLimits {
+    pub const DEFAULT: Self = Self {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_object_members: MAX_JSON_OBJECT_MEMBERS,
+        max_key_bytes: MAX_JSON_KEY_BYTES,
+    };
+
+    pub const REMOTE_MCP_RESPONSE: Self = Self {
+        max_depth: MAX_REMOTE_MCP_JSON_DEPTH,
+        max_nodes: MAX_REMOTE_MCP_JSON_NODES,
+        max_object_members: MAX_REMOTE_MCP_JSON_OBJECT_MEMBERS,
+        max_key_bytes: MAX_REMOTE_MCP_JSON_KEY_BYTES,
+    };
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RequestId {
@@ -320,6 +348,7 @@ struct StructuralCounters {
 #[derive(Clone)]
 struct StrictValueSeed {
     depth: usize,
+    limits: StrictJsonLimits,
     counters: Rc<RefCell<StructuralCounters>>,
     marker: Rc<Cell<StrictFailureMarker>>,
 }
@@ -331,6 +360,7 @@ impl StrictValueSeed {
         };
         Ok(Self {
             depth,
+            limits: self.limits,
             counters: Rc::clone(&self.counters),
             marker: Rc::clone(&self.marker),
         })
@@ -342,7 +372,7 @@ impl StrictValueSeed {
     }
 
     fn enter_node<E: de::Error>(&self) -> Result<(), E> {
-        if self.depth > MAX_JSON_DEPTH {
+        if self.depth > self.limits.max_depth {
             return Err(self.reject_structure());
         }
         let mut counters = self.counters.borrow_mut();
@@ -350,7 +380,7 @@ impl StrictValueSeed {
             drop(counters);
             return Err(self.reject_structure());
         };
-        if nodes > MAX_JSON_NODES {
+        if nodes > self.limits.max_nodes {
             drop(counters);
             return Err(self.reject_structure());
         }
@@ -360,6 +390,7 @@ impl StrictValueSeed {
 
     fn key_seed(&self) -> StrictKeySeed {
         StrictKeySeed {
+            limits: self.limits,
             counters: Rc::clone(&self.counters),
             marker: Rc::clone(&self.marker),
         }
@@ -379,6 +410,7 @@ fn mark_failure(marker: &Cell<StrictFailureMarker>, failure: StrictFailureMarker
 
 #[derive(Clone)]
 struct StrictKeySeed {
+    limits: StrictJsonLimits,
     counters: Rc<RefCell<StructuralCounters>>,
     marker: Rc<Cell<StrictFailureMarker>>,
 }
@@ -395,7 +427,7 @@ impl StrictKeySeed {
             drop(counters);
             return Err(self.reject_structure());
         };
-        if object_members > MAX_JSON_OBJECT_MEMBERS {
+        if object_members > self.limits.max_object_members {
             drop(counters);
             return Err(self.reject_structure());
         }
@@ -409,7 +441,7 @@ impl StrictKeySeed {
             drop(counters);
             return Err(self.reject_structure());
         };
-        if key_bytes > MAX_JSON_KEY_BYTES {
+        if key_bytes > self.limits.max_key_bytes {
             drop(counters);
             return Err(self.reject_structure());
         }
@@ -545,9 +577,21 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
 }
 
 pub fn parse_strict_json(input: &[u8]) -> Result<Value, StrictJsonError> {
+    parse_strict_json_with_limits(input, StrictJsonLimits::DEFAULT)
+}
+
+pub fn parse_strict_remote_mcp_json(input: &[u8]) -> Result<Value, StrictJsonError> {
+    parse_strict_json_with_limits(input, StrictJsonLimits::REMOTE_MCP_RESPONSE)
+}
+
+pub fn parse_strict_json_with_limits(
+    input: &[u8],
+    limits: StrictJsonLimits,
+) -> Result<Value, StrictJsonError> {
     let marker = Rc::new(Cell::new(StrictFailureMarker::None));
     let seed = StrictValueSeed {
         depth: 0,
+        limits,
         counters: Rc::new(RefCell::new(StructuralCounters::default())),
         marker: Rc::clone(&marker),
     };
@@ -562,5 +606,40 @@ pub fn parse_strict_json(input: &[u8]) -> Result<Value, StrictJsonError> {
             StrictFailureMarker::DuplicateKey => Err(StrictJsonError::DuplicateKey),
             StrictFailureMarker::StructuralBudget => Err(StrictJsonError::StructuralBudget),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_mcp_strict_json_accepts_large_catalog_while_enforcing_duplicates_and_budget() {
+        let mut large = String::from("{");
+        for index in 0..140_000 {
+            if index > 0 {
+                large.push(',');
+            }
+            let _ = fmt::write(&mut large, format_args!("\"k{index}\":1"));
+        }
+        large.push('}');
+        assert_eq!(
+            parse_strict_json(large.as_bytes()),
+            Err(StrictJsonError::StructuralBudget)
+        );
+        assert!(parse_strict_remote_mcp_json(large.as_bytes()).is_ok());
+        assert_eq!(
+            parse_strict_remote_mcp_json(br#"{"dup":1,"dup":2}"#),
+            Err(StrictJsonError::DuplicateKey)
+        );
+        let too_deep = format!(
+            "{}0{}",
+            "[".repeat(MAX_REMOTE_MCP_JSON_DEPTH + 1),
+            "]".repeat(MAX_REMOTE_MCP_JSON_DEPTH + 1)
+        );
+        assert_eq!(
+            parse_strict_remote_mcp_json(too_deep.as_bytes()),
+            Err(StrictJsonError::StructuralBudget)
+        );
     }
 }

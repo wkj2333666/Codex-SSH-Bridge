@@ -17,7 +17,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{BridgeError, BridgeResult, ErrorCode};
 use crate::mcp::stdio::{FrameEvent, FrameReader, serialize_json_line};
-use crate::mcp::{RequestId, method_not_found_response, parse_strict_json, result_response};
+use crate::mcp::{
+    RequestId, method_not_found_response, parse_strict_remote_mcp_json, result_response,
+};
 use crate::output::InternalSpoolOwner;
 use crate::quote::shell_word;
 use crate::ssh::{FixedOperationKind, FixedRunRequest, ForwardTransport, RootedPathInputs};
@@ -1192,7 +1194,8 @@ async fn read_stdout(stdout: ChildStdout, token: Option<String>, io: Arc<Process
             Ok(FrameEvent::Eof) => return EOF,
             Err(_) => return READ_ERROR,
         };
-        let Ok(message) = parse_strict_json(frame.strip_suffix(b"\r").unwrap_or(&frame)) else {
+        let Ok(message) = parse_strict_remote_mcp_json(frame.strip_suffix(b"\r").unwrap_or(&frame))
+        else {
             return Failure(ErrorCode::ProtocolError, "remote MCP sent invalid JSON");
         };
         match dispatch_message(message, &io).await {

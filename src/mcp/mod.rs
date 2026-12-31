@@ -388,7 +388,7 @@ impl<S: ToolService> McpServer<S> {
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": false}},
                     "serverInfo": {"name": "codex-ssh-bridge", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "Select Bash explicitly when required. Cancelling a mutating call may leave partial or unknown remote effects; inspect state and results instead of blindly retrying."
+                    "instructions": "Select Bash explicitly when required. For skills or MCP servers installed on a remote host, use remote_skills and remote_mcp_list/remote_mcp_call instead of launching them via remote_run. Cancelling a mutating call may leave partial or unknown remote effects; inspect state and results instead of blindly retrying."
                 });
                 *initialize_transition = Some(shape);
                 Some(result_response(id, result))
