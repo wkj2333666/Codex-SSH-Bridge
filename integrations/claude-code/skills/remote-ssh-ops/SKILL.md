@@ -37,3 +37,13 @@ description: Use the SSH Bridge MCP from Claude Code to inspect and edit files, 
    listener is on the bridge host's loopback interface. Check service
    readiness separately, use `remote_list_forwards` to inspect active
    listeners, and use `remote_close_forward` when done.
+8. Use `remote_skills` on the selected `host` to discover skill metadata. Pass
+   an absolute project `cwd` to include project skills and use `remote_read`
+   to open a returned `SKILL.md` path.
+9. Use `remote_mcp_list` with `host` and an optional absolute project `cwd`
+   to discover servers without starting them. Add `server` for a compact
+   catalog and `tools` with exact names to load selected schemas. Invoke a
+   tool with `remote_mcp_call`, keeping the same `cwd` for project servers.
+   Calls reuse the live stdio process and preserve its state. Use
+   `remote_mcp_close` with `host` and `server` when done, or close all sessions
+   for that host by omitting `server`.

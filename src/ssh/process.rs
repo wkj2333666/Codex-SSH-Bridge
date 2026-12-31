@@ -16,7 +16,7 @@ use std::time::SystemTime;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncWriteExt, duplex};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -92,6 +92,7 @@ pub struct RunTiming {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FixedOperationKind {
     ReadOnly,
+    ReadOnlyInMemory,
     Mutation,
 }
 
@@ -128,6 +129,7 @@ pub(crate) struct FixedRunResult {
     pub shell: ShellSelection,
     pub helper_mode: HelperMode,
     pub output: InternalCapturedOutput,
+    pub in_memory_stdout: Option<Vec<u8>>,
     pub elapsed_ms: u64,
     pub remote_process_may_continue: bool,
 }
@@ -290,13 +292,14 @@ pub struct SshRunner {
     sessions: Arc<SessionPool>,
 }
 
-/// Holds a session lease so Unix direct-TCP channels can reuse its OpenSSH
+/// Holds a session lease so Unix direct channels can reuse its OpenSSH
 /// master. Windows OpenSSH establishes the same channels without multiplexing.
 pub(crate) struct ForwardTransport {
     host: String,
     policy: SshPolicy,
     executable: PathBuf,
     environment: BTreeMap<OsString, OsString>,
+    physical_root: String,
     _session: SessionLease,
 }
 
@@ -316,6 +319,28 @@ impl ForwardTransport {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         command.spawn().map_err(BridgeError::io)
+    }
+
+    pub(crate) fn spawn_command(
+        &self,
+        remote_command: &str,
+    ) -> BridgeResult<tokio::process::Child> {
+        Command::new(&self.executable)
+            .args(&self.policy.options)
+            .arg("--")
+            .arg(&self.host)
+            .arg(remote_command)
+            .envs(&self.environment)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(BridgeError::io)
+    }
+
+    pub(crate) fn physical_root(&self) -> &str {
+        &self.physical_root
     }
 }
 
@@ -354,6 +379,7 @@ impl SshRunner {
             policy,
             executable: self.executable.clone(),
             environment: self.environment.clone(),
+            physical_root: capability.physical_root.clone(),
             _session: session,
         })
     }
@@ -1161,8 +1187,14 @@ impl SshRunner {
                 "fixed command timeout is outside the configured limit",
             ));
         }
+        let command_prefix = if request.kind == FixedOperationKind::ReadOnlyInMemory {
+            FIXED_PIPE_PREFIX
+        } else {
+            ""
+        };
         let transport_bytes = render_fixed_command_length(request.script, &request.args)?
-            .checked_add(request.stdin.as_ref().map_or(0, Vec::len))
+            .checked_add(command_prefix.len())
+            .and_then(|length| length.checked_add(request.stdin.as_ref().map_or(0, Vec::len)))
             .ok_or_else(|| {
                 BridgeError::new(
                     ErrorCode::RequestTooLarge,
@@ -1262,12 +1294,67 @@ impl SshRunner {
         let command_limit = limits
             .max_frame_bytes
             .checked_sub(stdin_bytes)
+            .and_then(|length| length.checked_sub(command_prefix.len()))
             .ok_or_else(rendered_too_large)?;
         let remote_command =
             render_fixed_command_text(request.script, &request.args, command_limit)?;
         let command_timeout = remaining_timeout(operation_deadline).map_err(|error| {
             attach_selected_context(error, &request.host, &capability.physical_root, &shell)
         })?;
+        if request.kind == FixedOperationKind::ReadOnlyInMemory {
+            // The dispatcher can spool remote stdout, and the local runtime may
+            // live in /tmp. Keep credential-bearing output in the direct pipe.
+            let transport = ForwardTransport {
+                host: request.host.clone(),
+                policy,
+                executable: self.executable.clone(),
+                environment: self.environment.clone(),
+                physical_root: capability.physical_root.clone(),
+                _session: session,
+            };
+            let started = Instant::now();
+            let command = format!("{command_prefix}{remote_command}");
+            let stdout = capture_fixed_in_memory(
+                &transport,
+                &command,
+                &mut request,
+                &cancel,
+                command_timeout,
+            )
+            .await
+            .map_err(|error| {
+                attach_selected_context(error, &request.host, transport.physical_root(), &shell)
+            })?;
+            let elapsed_ms = elapsed_ms(started.elapsed());
+            // The common result carries a spool for ordinary fixed operations.
+            // Leave it empty for the read-only wrapper's capability check.
+            let output = self
+                .output_store
+                .capture_internal(
+                    tokio::io::empty(),
+                    tokio::io::empty(),
+                    CaptureLimits {
+                        preview_bytes: 1,
+                        max_output_bytes: capture_limit,
+                    },
+                    cancel,
+                    CancellationToken::new(),
+                    request.cleanup,
+                )
+                .await
+                .map_err(|error| {
+                    attach_selected_context(error, &request.host, transport.physical_root(), &shell)
+                })?;
+            return Ok(FixedRunResult {
+                capability,
+                shell,
+                helper_mode: HelperMode::Shell,
+                output,
+                in_memory_stdout: Some(stdout),
+                elapsed_ms,
+                remote_process_may_continue: false,
+            });
+        }
         let response_timeout = command_timeout
             .checked_add(REMOTE_TIMEOUT_RETURN_GRACE)
             .ok_or_else(|| BridgeError::invalid_argument("fixed command timeout is too large"))?;
@@ -1373,6 +1460,7 @@ impl SshRunner {
             shell,
             helper_mode: session.helper_mode(),
             output,
+            in_memory_stdout: None,
             elapsed_ms: session_elapsed_ms,
             remote_process_may_continue: session_remote_process_may_continue,
         })
@@ -1898,7 +1986,7 @@ fn job_response_matches(request: &JobControlRequest, response: &JobControlRespon
 impl FixedOperationKind {
     fn after_spawn_error(self, error: BridgeError) -> BridgeError {
         match self {
-            Self::ReadOnly => error,
+            Self::ReadOnly | Self::ReadOnlyInMemory => error,
             Self::Mutation => mutation_unknown(error),
         }
     }
@@ -2114,6 +2202,8 @@ fn render_fixed_command_length(script: &str, args: &[String]) -> BridgeResult<us
 
 const FIXED_COMMAND_PREFIX: &str = "exec sh -c ";
 const FIXED_COMMAND_ARG0: &str = " codex-ssh-bridge-op";
+const FIXED_PIPE_PREFIX: &str = "printf '\\000CODEX_SSH_FIXED\\000'; ";
+const FIXED_PIPE_MARKER: &[u8] = b"\0CODEX_SSH_FIXED\0";
 
 fn render_fixed_command_text(
     script: &str,
@@ -2267,6 +2357,81 @@ async fn write_stdin(
         }
     }
     Ok(())
+}
+
+async fn capture_fixed_in_memory(
+    transport: &ForwardTransport,
+    command: &str,
+    request: &mut FixedRunRequest,
+    cancel: &CancellationToken,
+    deadline: Duration,
+) -> BridgeResult<Vec<u8>> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_error(false, 0));
+    }
+    let mut child = transport.spawn_command(command)?;
+    let stdout = child.stdout.take().expect("fixed SSH stdout is piped");
+    let stderr = child.stderr.take().expect("fixed SSH stderr is piped");
+    let stdin = child.stdin.take();
+    let phase = Phase::Fixed { kind: request.kind };
+    let stop = async {
+        let (status, mut stdout, stderr, ()) = tokio::try_join!(
+            async { child.wait().await.map_err(BridgeError::io) },
+            read_fixed_stream(stdout, request.stdout_limit),
+            read_fixed_stream(stderr, request.stderr_limit),
+            async {
+                write_stdin(stdin, request.stdin.take(), false)
+                    .await
+                    .map_err(BridgeError::io)
+            },
+        )?;
+        if !status.success() {
+            let mut error = BridgeError::new(
+                ErrorCode::RemoteExit,
+                "remote fixed operation failed",
+                false,
+            );
+            error.details.exit_status = Some(status.code().unwrap_or(-1));
+            error.details.bytes_seen = Some((stdout.len() + stderr.len()) as u64);
+            return Err(error);
+        }
+        // Discard any login banner ahead of the fixed command's output.
+        let start = memchr::memmem::find(&stdout, FIXED_PIPE_MARKER).ok_or_else(|| {
+            BridgeError::new(
+                ErrorCode::ProtocolError,
+                "fixed output marker is missing",
+                false,
+            )
+        })?;
+        drop(stdout.drain(..start + FIXED_PIPE_MARKER.len()));
+        Ok(stdout)
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(cancelled_error(true, 0)),
+        () = tokio::time::sleep(deadline) => Err(phase.timeout_error(0)),
+        result = stop => result,
+    }
+}
+
+async fn read_fixed_stream(stream: impl AsyncRead + Unpin, limit: u64) -> BridgeResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    stream
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(BridgeError::io)?;
+    if bytes.len() as u64 > limit {
+        let mut error = BridgeError::new(
+            ErrorCode::OutputLimit,
+            "fixed output exceeded its stream limit",
+            false,
+        );
+        error.details.bytes_seen = Some(bytes.len() as u64);
+        error.details.remote_process_may_continue = Some(true);
+        return Err(error);
+    }
+    Ok(bytes)
 }
 
 fn joined_stdin(result: Result<std::io::Result<()>, tokio::task::JoinError>) -> BridgeResult<()> {

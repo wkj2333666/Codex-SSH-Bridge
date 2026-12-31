@@ -97,7 +97,7 @@ async fn binary_exposes_claude_code_tools_and_rejects_codex_patch() {
     };
     assert_eq!(response(1)["result"]["protocolVersion"], "2025-11-25");
     let tools = response(2)["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 26);
     assert!(
         tools
             .iter()
@@ -108,6 +108,17 @@ async fn binary_exposes_claude_code_tools_and_rejects_codex_patch() {
             .iter()
             .all(|tool| tool["name"] != "remote_apply_patch")
     );
+    for name in [
+        "remote_skills",
+        "remote_mcp_list",
+        "remote_mcp_call",
+        "remote_mcp_close",
+    ] {
+        assert!(
+            tools.iter().any(|tool| tool["name"] == name),
+            "missing {name}"
+        );
+    }
 
     let tool = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
     let edit = &tool("remote_edit")["inputSchema"]["properties"];

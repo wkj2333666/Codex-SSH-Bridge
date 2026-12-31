@@ -4,8 +4,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-const EXPECTED_TOOLS: [&str; 22] = [
+const EXPECTED_TOOLS: [&str; 26] = [
     "remote_hosts",
+    "remote_skills",
+    "remote_mcp_list",
+    "remote_mcp_call",
+    "remote_mcp_close",
     "remote_list",
     "remote_stat",
     "remote_search",

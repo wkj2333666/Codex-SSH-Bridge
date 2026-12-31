@@ -12,12 +12,13 @@ use crate::remote::{
     AggregateKind, ApplyPatchResult, DiscardEditsResult, EditStatusResult, EncodedValue,
     HostsResult, ListResult, OutputReadResult, ReadEntry, ReadResult, RemoteBridge, RemoteContext,
     RemoteFileKind, RemoteJobDeleteResult, RemoteJobListResult, RemoteJobLogsResult,
-    RemoteJobStartResult, RemoteJobStatusResult, RemoteRunResult, RetentionProvenance,
-    SearchResult, ShellMetadata, ShellName, StatEntry, StatResult, SyncEditsResult, ValueEncoding,
-    WriteResult,
+    RemoteJobStartResult, RemoteJobStatusResult, RemoteMcpCallResult, RemoteMcpCloseResult,
+    RemoteMcpListOutput, RemoteMcpListResult, RemoteMcpTransportKind, RemoteRunResult,
+    RemoteSkillsResult, RetentionProvenance, SearchResult, ShellMetadata, ShellName, StatEntry,
+    StatResult, SyncEditsResult, ValueEncoding, WriteResult,
 };
 
-use super::{CallToolResult, TextContent, WireBudget};
+use super::{CallToolResult, Content, ImageContent, TextContent, WireBudget};
 
 const MODEL_INLINE_RESULT_BYTES: usize = 32 * 1024;
 const SAFE_TEXT_BYTES: usize = 1_024;
@@ -167,6 +168,7 @@ pub async fn hosts(
                 RetainedPresentation {
                     text,
                     structured_content: json!({"hosts":hosts}),
+                    overflow_metadata: None,
                     expose_output: false,
                     provenance,
                     output_ref: None,
@@ -179,6 +181,332 @@ pub async fn hosts(
         }
         Err(error) => render_error_retained(bridge, error, budget, cancel).await,
     }
+}
+
+pub async fn remote_skills(
+    bridge: Arc<RemoteBridge>,
+    result: Result<RemoteSkillsResult, BridgeError>,
+    budget: WireBudget,
+    cancel: CancellationToken,
+) -> CallToolResult {
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => return render_error_retained(bridge, error, budget, cancel).await,
+    };
+    let mut lines = vec![format!("Skills on {}", result.host)];
+    lines.extend(result.skills.iter().map(|skill| {
+        format!(
+            "{} ({}): {} [{}]",
+            skill.name, skill.source, skill.description, skill.path
+        )
+    }));
+    if result.truncated {
+        lines.push("Skill list was truncated. Refine query or increase max_skills.".to_owned());
+    }
+    lines.extend(
+        result
+            .warnings
+            .iter()
+            .map(|warning| format!("Warning: {warning}")),
+    );
+    let mut structured_content = json!({
+        "host":result.host, "skills":result.skills, "truncated":result.truncated
+    });
+    if !result.warnings.is_empty() {
+        structured_content["warnings"] = json!(result.warnings);
+    }
+    render_text_retained(
+        bridge,
+        RetainedPresentation {
+            text: lines.join("\n"),
+            structured_content,
+            overflow_metadata: Some(json!({"host":result.host, "skills":[]})),
+            expose_output: false,
+            provenance: RetentionProvenance::Remote(result.context),
+            output_ref: None,
+            truncated: false,
+        },
+        budget,
+        cancel,
+    )
+    .await
+}
+
+pub async fn remote_mcp_list(
+    bridge: Arc<RemoteBridge>,
+    result: Result<RemoteMcpListResult, BridgeError>,
+    budget: WireBudget,
+    cancel: CancellationToken,
+) -> CallToolResult {
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => return render_error_retained(bridge, error, budget, cancel).await,
+    };
+    let (text, overflow_metadata) = remote_mcp_list_text(&result.output);
+    render_text_retained(
+        bridge,
+        RetainedPresentation {
+            text,
+            structured_content: json!(result.output),
+            overflow_metadata: Some(overflow_metadata),
+            expose_output: false,
+            provenance: RetentionProvenance::Remote(result.context),
+            output_ref: None,
+            truncated: false,
+        },
+        budget,
+        cancel,
+    )
+    .await
+}
+
+fn remote_mcp_list_text(output: &RemoteMcpListOutput) -> (String, Value) {
+    let mut lines = Vec::new();
+    let (overflow_metadata, warnings) = match output {
+        RemoteMcpListOutput::Servers {
+            host,
+            servers,
+            warnings,
+        } => {
+            lines.push(format!("MCP servers on {host}"));
+            for server in servers {
+                let transport = match server.transport {
+                    RemoteMcpTransportKind::Stdio => "stdio",
+                    RemoteMcpTransportKind::Http => "http",
+                    RemoteMcpTransportKind::Sse => "sse",
+                };
+                let mut line = format!(
+                    "{} ({transport}, {}): {}",
+                    server.name, server.state, server.source
+                );
+                if !server.supported {
+                    line.push_str(" [transport unavailable]");
+                }
+                if let Some(count) = server.tool_count {
+                    line.push_str(&format!(" [{count} tools]"));
+                }
+                lines.push(line);
+            }
+            (json!({"mode":"servers", "host":host}), warnings)
+        }
+        RemoteMcpListOutput::Tools {
+            host,
+            server,
+            instructions,
+            total_tools,
+            tools,
+            warnings,
+        } => {
+            lines.push(format!(
+                "MCP tools on {host}/{server} ({} of {total_tools})",
+                tools.len()
+            ));
+            lines.extend(instructions.iter().cloned());
+            lines.extend(
+                tools
+                    .iter()
+                    .map(|tool| format!("{}: {}", tool.name, tool.description)),
+            );
+            (
+                json!({"mode":"tools", "host":host, "server":server, "total_tools":total_tools}),
+                warnings,
+            )
+        }
+        RemoteMcpListOutput::Schemas {
+            host,
+            server,
+            instructions,
+            tools,
+            missing_tools,
+            warnings,
+        } => {
+            lines.push(format!("MCP tool schemas on {host}/{server}"));
+            lines.extend(instructions.iter().cloned());
+            for tool in tools {
+                let name = match &tool.title {
+                    Some(title) => format!("{} ({title})", tool.name),
+                    None => tool.name.clone(),
+                };
+                lines.push(format!(
+                    "{name}: {}\n  inputSchema: {}",
+                    tool.description, tool.input_schema
+                ));
+                if let Some(annotations) = &tool.annotations {
+                    lines.push(format!("  annotations: {annotations}"));
+                }
+            }
+            if !missing_tools.is_empty() {
+                lines.push(format!("Missing tools: {}", missing_tools.join(", ")));
+            }
+            (
+                json!({"mode":"schemas", "host":host, "server":server}),
+                warnings,
+            )
+        }
+    };
+    lines.extend(warnings.iter().map(|warning| format!("Warning: {warning}")));
+    (lines.join("\n"), overflow_metadata)
+}
+
+pub async fn remote_mcp_call(
+    bridge: Arc<RemoteBridge>,
+    result: Result<RemoteMcpCallResult, BridgeError>,
+    budget: WireBudget,
+    cancel: CancellationToken,
+) -> CallToolResult {
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => return render_error_retained(bridge, error, budget, cancel).await,
+    };
+    let mut text = result.text;
+    let mut images = Vec::new();
+    for image in result.images {
+        if let Some(mime_type) = remote_mcp_image_type(&image.mime_type) {
+            images.push(Content::Image(ImageContent {
+                kind: "image",
+                data: image.data,
+                mime_type,
+            }));
+        } else {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str("Omitted image with an unsupported MIME type.");
+        }
+    }
+    let has_images = !images.is_empty();
+    let inline_limit = if has_images {
+        budget.result_bytes
+    } else {
+        model_budget(budget)
+    };
+    let metadata = json!({"host":result.host, "server":result.server, "tool":result.tool});
+    let mut rendered = CallToolResult {
+        content: images,
+        structured_content: metadata.clone(),
+        is_error: result.is_error,
+    };
+    if let Some(structured) = result.structured_content {
+        rendered.structured_content["structured_content"] = structured;
+    }
+    if !text.is_empty() {
+        rendered
+            .content
+            .insert(0, TextContent::new(text.clone()).into());
+    }
+    if serialized_at_most(&rendered, inline_limit) {
+        return rendered;
+    }
+    if !text.is_empty() {
+        rendered.content.remove(0);
+    }
+
+    rendered.structured_content["truncated"] = json!(true);
+    // Reserve an OutputStore reference while checking the remaining inline fields.
+    let reference_wire_bytes = br#","output_ref":"""#.len() + 32;
+    if !serialized_at_most(&rendered, inline_limit.saturating_sub(reference_wire_bytes)) {
+        if has_images {
+            return remote_mcp_image_limit(budget);
+        }
+        let structured = std::mem::replace(&mut rendered.structured_content, metadata);
+        rendered.structured_content["truncated"] = json!(true);
+        if let Some(detail) = structured.get("structured_content") {
+            if !text.is_empty() {
+                text.push_str("\n\nStructured content:\n");
+            }
+            text.push_str(&detail.to_string());
+        }
+    }
+    let preview = truncate_utf8(&text, model_budget(budget));
+    if !text.is_empty()
+        && let Ok(reference) = bridge
+            .retain_presentation(RetentionProvenance::Remote(result.context), text, cancel)
+            .await
+    {
+        rendered.structured_content["output_ref"] = json!(reference.as_str());
+    }
+    if has_images {
+        return remote_mcp_image_preview(rendered, preview, budget);
+    }
+    bounded_text_result(
+        preview,
+        rendered.structured_content,
+        rendered.is_error,
+        false,
+        budget,
+    )
+}
+
+fn remote_mcp_image_type(mime_type: &str) -> Option<&'static str> {
+    if mime_type.eq_ignore_ascii_case("image/jpg") {
+        return Some("image/jpeg");
+    }
+    ["image/png", "image/jpeg", "image/webp", "image/gif"]
+        .into_iter()
+        .find(|allowed| mime_type.eq_ignore_ascii_case(allowed))
+}
+
+fn remote_mcp_image_preview(
+    mut result: CallToolResult,
+    mut preview: String,
+    budget: WireBudget,
+) -> CallToolResult {
+    if !serialized_at_most(&result, budget.result_bytes) {
+        return remote_mcp_image_limit(budget);
+    }
+    if !preview.is_empty() {
+        result
+            .content
+            .insert(0, TextContent::new(preview.clone()).into());
+        while !serialized_at_most(&result, budget.result_bytes) {
+            preview = truncate_utf8(&preview, preview.len() / 2);
+            if preview.is_empty() {
+                result.content.remove(0);
+                break;
+            }
+            result.content[0] = TextContent::new(preview.clone()).into();
+        }
+    }
+    result
+}
+
+fn remote_mcp_image_limit(budget: WireBudget) -> CallToolResult {
+    render_error(
+        BridgeError::new(
+            ErrorCode::OutputLimit,
+            "remote MCP image result exceeds the MCP response budget",
+            false,
+        ),
+        budget,
+    )
+}
+
+pub fn remote_mcp_close(
+    result: Result<RemoteMcpCloseResult, BridgeError>,
+    budget: WireBudget,
+) -> CallToolResult {
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => return render_error(error, budget),
+    };
+    let text = if result.closed.is_empty() {
+        format!("no active MCP sessions closed on {}", result.host)
+    } else {
+        format!("closed {}", result.closed.join(", "))
+    };
+    let mut rendered = CallToolResult::text("");
+    rendered.structured_content = json!(result);
+    if !serialized_at_most(&rendered, total_budget(budget)) {
+        return render_error(
+            BridgeError::new(
+                ErrorCode::OutputLimit,
+                "closed MCP session list exceeds the MCP response budget",
+                false,
+            ),
+            budget,
+        );
+    }
+    bounded_text_result(text, rendered.structured_content, false, false, budget)
 }
 
 pub async fn list(
@@ -197,6 +525,7 @@ pub async fn list(
                 RetainedPresentation {
                     text,
                     structured_content: json!({}),
+                    overflow_metadata: None,
                     expose_output: true,
                     provenance,
                     output_ref: None,
@@ -226,6 +555,7 @@ pub async fn stat(
                 RetainedPresentation {
                     text,
                     structured_content: json!({}),
+                    overflow_metadata: None,
                     expose_output: true,
                     provenance,
                     output_ref: None,
@@ -256,6 +586,7 @@ pub async fn search(
                 RetainedPresentation {
                     text,
                     structured_content: json!({}),
+                    overflow_metadata: None,
                     expose_output: true,
                     provenance,
                     output_ref: None,
@@ -294,6 +625,7 @@ pub async fn read(
                 RetainedPresentation {
                     text,
                     structured_content: json!({}),
+                    overflow_metadata: None,
                     expose_output: true,
                     provenance,
                     output_ref: None,
@@ -460,6 +792,7 @@ pub async fn write(
                 RetainedPresentation {
                     text,
                     structured_content: json!({}),
+                    overflow_metadata: None,
                     expose_output: true,
                     provenance,
                     output_ref: None,
@@ -488,6 +821,7 @@ pub async fn apply_patch(
                 RetainedPresentation {
                     text: "Done!".to_owned(),
                     structured_content: json!({}),
+                    overflow_metadata: None,
                     expose_output: true,
                     provenance,
                     output_ref: None,
@@ -534,6 +868,7 @@ pub async fn run(
                 RetainedPresentation {
                     text,
                     structured_content: metadata,
+                    overflow_metadata: None,
                     expose_output: true,
                     provenance,
                     output_ref: existing_ref,
@@ -762,6 +1097,7 @@ fn job_logs_text(stdout: &str, stderr: &str) -> String {
 struct RetainedPresentation {
     text: String,
     structured_content: Value,
+    overflow_metadata: Option<Value>,
     expose_output: bool,
     provenance: RetentionProvenance,
     output_ref: Option<String>,
@@ -785,8 +1121,12 @@ async fn render_text_retained(
         return rendered;
     }
 
+    let mut metadata = object(
+        presentation
+            .overflow_metadata
+            .unwrap_or(presentation.structured_content),
+    );
     if presentation.text.is_empty() {
-        let mut metadata = object(presentation.structured_content);
         metadata.insert("truncated".to_owned(), Value::Bool(true));
         return bounded_text_result(
             presentation.text,
@@ -805,7 +1145,6 @@ async fn render_text_retained(
             .ok()
             .map(|reference| reference.as_str().to_owned()),
     };
-    let mut metadata = object(presentation.structured_content);
     metadata.insert("truncated".to_owned(), Value::Bool(true));
     if let Some(output_ref) = retained {
         metadata.insert("output_ref".to_owned(), Value::String(output_ref));
@@ -1397,8 +1736,8 @@ mod tests {
     use crate::config::{Config, HostLimitOverrides, HostProfile};
     use crate::output::{OutputStore, StreamKind};
     use crate::remote::{
-        EncodedOutputPreview, HostInfo, ListEntry, ReadEntry, RemoteFileKind, RemoteMetadata,
-        SearchEngine, SearchMatch, StatEntry,
+        EncodedOutputPreview, HostInfo, ListEntry, ReadEntry, RemoteFileKind, RemoteMcpImageBlock,
+        RemoteMetadata, SearchEngine, SearchMatch, StatEntry,
     };
     use crate::ssh::{RuntimePaths, SshRunner};
 
@@ -1444,7 +1783,12 @@ mod tests {
         let runtime_base = tempfile::TempDir::new().unwrap();
         let runtime = RuntimePaths::ensure_from_base(runtime_base.path()).unwrap();
         let store = Arc::new(OutputStore::new(&runtime).unwrap());
-        let config = Arc::new(Config {
+        let runner = Arc::new(SshRunner::new(fixture_config(), runtime, store).unwrap());
+        (runtime_base, Arc::new(RemoteBridge::new(runner)))
+    }
+
+    fn fixture_config() -> Arc<Config> {
+        Arc::new(Config {
             hosts: BTreeMap::from([(
                 "dev".to_owned(),
                 HostProfile {
@@ -1455,9 +1799,7 @@ mod tests {
                 },
             )]),
             ..Config::default()
-        });
-        let runner = Arc::new(SshRunner::new(config, runtime, store).unwrap());
-        (runtime_base, Arc::new(RemoteBridge::new(runner)))
+        })
     }
 
     fn context() -> RemoteContext {
@@ -1471,6 +1813,245 @@ mod tests {
                 fallback: false,
             },
             helper_mode: None,
+        }
+    }
+
+    fn mcp_call_result() -> RemoteMcpCallResult {
+        RemoteMcpCallResult {
+            context: context(),
+            host: "dev".to_owned(),
+            server: "svc".to_owned(),
+            tool: "inspect".to_owned(),
+            text: String::new(),
+            images: Vec::new(),
+            structured_content: None,
+            is_error: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_mcp_call_maps_native_image_types_and_notes_unsupported_images() {
+        let (_runtime, bridge) = bridge_fixture();
+        let images = [
+            "IMAGE/PNG",
+            "Image/JPEG",
+            "image/JPG",
+            "image/WebP",
+            "image/GIF",
+            "image/svg+xml",
+        ]
+        .map(|mime_type| RemoteMcpImageBlock {
+            mime_type: mime_type.to_owned(),
+            data: "YQ==".to_owned(),
+        });
+        let rendered = result_value(
+            remote_mcp_call(
+                bridge,
+                Ok(RemoteMcpCallResult {
+                    text: "Screenshot".to_owned(),
+                    images: images.into(),
+                    structured_content: Some(json!({"width":10})),
+                    ..mcp_call_result()
+                }),
+                roomy_budget(),
+                CancellationToken::new(),
+            )
+            .await,
+        );
+        assert_eq!(
+            text_value(&rendered),
+            "Screenshot\nOmitted image with an unsupported MIME type."
+        );
+        let blocks = rendered["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 6);
+        for (block, mime_type) in blocks[1..].iter().zip([
+            "image/png",
+            "image/jpeg",
+            "image/jpeg",
+            "image/webp",
+            "image/gif",
+        ]) {
+            assert_eq!(
+                *block,
+                json!({"type":"image", "data":"YQ==", "mimeType":mime_type})
+            );
+        }
+        assert_eq!(
+            rendered["structuredContent"],
+            json!({
+                "host":"dev", "server":"svc", "tool":"inspect", "structured_content":{"width":10}
+            })
+        );
+        assert!(rendered.get("isError").is_none());
+    }
+
+    #[tokio::test]
+    async fn remote_mcp_call_preserves_inline_tool_errors() {
+        let (_runtime, bridge) = bridge_fixture();
+        let rendered = result_value(
+            remote_mcp_call(
+                bridge,
+                Ok(RemoteMcpCallResult {
+                    text: "tool failed".to_owned(),
+                    is_error: true,
+                    ..mcp_call_result()
+                }),
+                roomy_budget(),
+                CancellationToken::new(),
+            )
+            .await,
+        );
+        assert_eq!(rendered["isError"], true);
+        assert_eq!(text_value(&rendered), "tool failed");
+    }
+
+    #[tokio::test]
+    async fn remote_mcp_call_rejects_images_over_the_wire_budget() {
+        let (_runtime, bridge) = bridge_fixture();
+        let budget = WireBudget {
+            result_bytes: 512,
+            ..roomy_budget()
+        };
+        let rendered = result_value(
+            remote_mcp_call(
+                bridge,
+                Ok(RemoteMcpCallResult {
+                    images: vec![RemoteMcpImageBlock {
+                        data: "YQ==".repeat(256),
+                        mime_type: "image/png".to_owned(),
+                    }],
+                    ..mcp_call_result()
+                }),
+                budget,
+                CancellationToken::new(),
+            )
+            .await,
+        );
+        assert_eq!(rendered["isError"], true);
+        assert_eq!(
+            rendered["structuredContent"]["error"]["code"],
+            "OUTPUT_LIMIT"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_mcp_call_pages_oversized_text_and_structured_content() {
+        let runtime_base = tempfile::TempDir::new().unwrap();
+        let runtime = RuntimePaths::ensure_from_base(runtime_base.path()).unwrap();
+        let store = Arc::new(OutputStore::new(&runtime).unwrap());
+        let runner = Arc::new(
+            SshRunner::with_executable(
+                fixture_config(),
+                runtime,
+                store,
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-ssh.sh"),
+                BTreeMap::from([("FAKE_SSH_ROOT".into(), crate::REMOTE_OPERATION_ROOT.into())]),
+            )
+            .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+        let (_, capability) = runner.prepare_host("dev", &cancel).await.unwrap();
+        let context = RemoteContext {
+            physical_root: capability.physical_root.clone(),
+            ..context()
+        };
+        let bridge = Arc::new(RemoteBridge::new(runner));
+        let budget = WireBudget {
+            result_bytes: 512,
+            ..roomy_budget()
+        };
+
+        let text = "é".repeat(MODEL_INLINE_RESULT_BYTES);
+        let detail = json!({"detail":"x".repeat(MODEL_INLINE_RESULT_BYTES)});
+        for (data, expected, has_image) in [
+            (
+                RemoteMcpCallResult {
+                    text: text.clone(),
+                    is_error: true,
+                    ..mcp_call_result()
+                },
+                text.clone(),
+                false,
+            ),
+            (
+                RemoteMcpCallResult {
+                    text: text.clone(),
+                    images: vec![RemoteMcpImageBlock {
+                        data: "YQ==".to_owned(),
+                        mime_type: "image/png".to_owned(),
+                    }],
+                    is_error: true,
+                    ..mcp_call_result()
+                },
+                text,
+                true,
+            ),
+            (
+                RemoteMcpCallResult {
+                    structured_content: Some(detail.clone()),
+                    ..mcp_call_result()
+                },
+                detail.to_string(),
+                false,
+            ),
+        ] {
+            let is_error = data.is_error;
+            let rendered = remote_mcp_call(
+                Arc::clone(&bridge),
+                Ok(RemoteMcpCallResult {
+                    context: context.clone(),
+                    ..data
+                }),
+                budget,
+                cancel.clone(),
+            )
+            .await;
+            assert_eq!(rendered.is_error, is_error);
+            assert_eq!(rendered.structured_content["truncated"], true);
+            if has_image {
+                assert!(serialized_at_most(&rendered, budget.result_bytes));
+                assert!(matches!(rendered.content.last(), Some(Content::Image(_))));
+            }
+            let output_ref = rendered.structured_content["output_ref"].as_str().unwrap();
+            let page = bridge
+                .output_read(
+                    crate::remote::OutputReadRequest {
+                        output_ref: output_ref.to_owned(),
+                        stream: StreamKind::Stdout,
+                        offset: 0,
+                        max_bytes: expected.len(),
+                    },
+                    cancel.clone(),
+                )
+                .await
+                .unwrap();
+            assert!(page.eof);
+            assert_eq!(page.data.value, expected);
+        }
+    }
+
+    #[test]
+    fn remote_mcp_close_formats_active_and_empty_results() {
+        for (closed, text) in [
+            (
+                vec!["alpha".to_owned(), "beta".to_owned()],
+                "closed alpha, beta",
+            ),
+            (Vec::new(), "no active MCP sessions closed on dev"),
+        ] {
+            let rendered = result_value(remote_mcp_close(
+                Ok(RemoteMcpCloseResult {
+                    host: "dev".to_owned(),
+                    closed: closed.clone(),
+                }),
+                roomy_budget(),
+            ));
+            assert_eq!(text_value(&rendered), text);
+            assert_eq!(
+                rendered["structuredContent"],
+                json!({"host":"dev", "closed":closed})
+            );
         }
     }
 
