@@ -633,7 +633,7 @@ mod tests {
             Err(StrictJsonError::DuplicateKey)
         );
         let too_deep = format!(
-            "{}{}",
+            "{}0{}",
             "[".repeat(MAX_REMOTE_MCP_JSON_DEPTH + 1),
             "]".repeat(MAX_REMOTE_MCP_JSON_DEPTH + 1)
         );
