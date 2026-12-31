@@ -399,7 +399,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
         definition(
             "remote_mcp_call",
             "Call a remote MCP tool",
-            "Invoke a tool on a persistent stdio MCP server on one SSH host. Use remote_mcp_list to discover its input schema. The optional timeout overrides the server's tool timeout.",
+            "Invoke a tool on a persistent stdio, Streamable HTTP, or SSE MCP server on one SSH host. Use remote_mcp_list to discover its input schema. The optional timeout overrides the server's tool timeout.",
             object(
                 json!({
                     "host": host_schema(),

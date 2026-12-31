@@ -321,6 +321,28 @@ impl ForwardTransport {
         command.spawn().map_err(BridgeError::io)
     }
 
+    pub(crate) fn spawn_tcp(
+        &self,
+        target_host: &str,
+        target_port: u16,
+    ) -> BridgeResult<tokio::process::Child> {
+        let target = format_tcp_forward_target(target_host, target_port)?;
+        let mut command = Command::new(&self.executable);
+        command
+            .args(&self.policy.options)
+            .arg("-W")
+            .arg(target)
+            .arg("--")
+            .arg(&self.host)
+            .envs(&self.environment)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command.spawn().map_err(BridgeError::io)
+    }
+
     pub(crate) fn spawn_command(
         &self,
         remote_command: &str,
@@ -342,6 +364,40 @@ impl ForwardTransport {
     pub(crate) fn physical_root(&self) -> &str {
         &self.physical_root
     }
+}
+
+fn format_tcp_forward_target(target_host: &str, target_port: u16) -> BridgeResult<String> {
+    if target_port == 0 {
+        return Err(BridgeError::invalid_argument(
+            "TCP forward target port must be non-zero",
+        ));
+    }
+    if target_host.is_empty() || target_host.len() > 255 {
+        return Err(BridgeError::invalid_argument(
+            "TCP forward target host must be between 1 and 255 bytes",
+        ));
+    }
+    if target_host.starts_with('-') {
+        return Err(BridgeError::invalid_argument(
+            "TCP forward target host must not start with '-'",
+        ));
+    }
+    if target_host
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '\0' | '/' | '\\'))
+    {
+        return Err(BridgeError::invalid_argument(
+            "TCP forward target host contains disallowed characters",
+        ));
+    }
+    let target = if target_host.contains(':')
+        && !(target_host.starts_with('[') && target_host.ends_with(']'))
+    {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
+    Ok(target)
 }
 
 impl SshRunner {
@@ -2556,8 +2612,9 @@ fn elapsed_ms(duration: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChildSpec, FixedOperationKind, Phase, SessionPool, SshRunner, capability_probe_command,
-        mutation_unknown, render_fixed_command, render_fixed_command_text,
+        ChildSpec, FixedOperationKind, ForwardTransport, Phase, SessionPool, SshRunner,
+        capability_probe_command, format_tcp_forward_target, mutation_unknown,
+        render_fixed_command, render_fixed_command_text,
     };
     use crate::capability::parse_probe_output;
     use crate::capability::{ShellKind, ShellSelection};
@@ -2565,7 +2622,9 @@ mod tests {
     use crate::error::{BridgeError, ErrorCode};
     use crate::output::{CaptureLimits, InternalSpoolOwner, OutputStore};
     use crate::path::RemotePath;
-    use crate::ssh::{HostSession, RuntimePaths, SessionAction, SessionOutput, SessionRequest};
+    use crate::ssh::{
+        HostSession, RuntimePaths, SessionAction, SessionOutput, SessionRequest, SshPolicy,
+    };
     use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::path::PathBuf;
@@ -3418,5 +3477,103 @@ mod tests {
         assert_eq!(task5_call_count(&log, "P"), 1);
         assert_eq!(task5_call_count(&log, "S"), 1);
         assert_eq!(task5_call_count(&log, "C"), 0);
+    }
+
+    #[test]
+    fn spawn_tcp_validates_and_formats_targets() {
+        assert_eq!(
+            format_tcp_forward_target("127.0.0.1", 8080).unwrap(),
+            "127.0.0.1:8080"
+        );
+        assert_eq!(
+            format_tcp_forward_target("mcp.internal", 3000).unwrap(),
+            "mcp.internal:3000"
+        );
+        let max_host = "a".repeat(255);
+        assert_eq!(
+            format_tcp_forward_target(&max_host, 80).unwrap(),
+            format!("{max_host}:80")
+        );
+        assert_eq!(
+            format_tcp_forward_target("::1", 8080).unwrap(),
+            "[::1]:8080"
+        );
+        assert_eq!(
+            format_tcp_forward_target("[::1]", 8080).unwrap(),
+            "[::1]:8080"
+        );
+        assert_eq!(
+            format_tcp_forward_target("2001:db8::1", 443).unwrap(),
+            "[2001:db8::1]:443"
+        );
+        assert_eq!(
+            format_tcp_forward_target("[2001:db8::1]", 443).unwrap(),
+            "[2001:db8::1]:443"
+        );
+
+        let too_long = "a".repeat(256);
+        for (host, port) in [
+            ("127.0.0.1", 0),
+            ("::1", 0),
+            ("", 8080),
+            (too_long.as_str(), 8080),
+            ("-oProxyCommand=evil", 8080),
+            ("-host", 8080),
+            ("host name", 8080),
+            ("host\tname", 8080),
+            (" host", 8080),
+            ("host ", 8080),
+            ("host\u{00a0}name", 8080),
+            ("host\nname", 8080),
+            ("host\rname", 8080),
+            ("host\0name", 8080),
+            ("host\x1bname", 8080),
+            ("host\x7fname", 8080),
+            ("host/path", 8080),
+            ("host\\path", 8080),
+        ] {
+            let error = format_tcp_forward_target(host, port).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidArgument, "{host:?}:{port}");
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_tcp_rejects_invalid_targets_before_spawning() {
+        let base = tempfile::TempDir::new().unwrap();
+        let runtime = RuntimePaths::ensure_from_base(base.path()).unwrap();
+        let policy =
+            SshPolicy::for_host("dev", Config::default().limits(), &runtime, "dev-id").unwrap();
+        let pool = Arc::new(SessionPool::default());
+        let session = Arc::new(HostSession::wedged_for_test(
+            "dev",
+            crate::MAX_FRAME_BYTES,
+            crate::MAX_OUTPUT_BYTES,
+        ));
+        let lease = pool.insert_leased("dev", session);
+        let transport = ForwardTransport {
+            host: "dev".to_owned(),
+            policy,
+            executable: PathBuf::from("/no/such/ssh-for-spawn-tcp"),
+            environment: BTreeMap::new(),
+            physical_root: "/".to_owned(),
+            _session: lease,
+        };
+
+        for (host, port) in [
+            ("127.0.0.1", 0),
+            ("", 8080),
+            ("-oProxyCommand=bad", 8080),
+            ("host name", 8080),
+            ("host\nname", 8080),
+            ("host\0name", 8080),
+            ("host/path", 8080),
+            ("host\\path", 8080),
+        ] {
+            let error = transport.spawn_tcp(host, port).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidArgument, "{host:?}:{port}");
+        }
+
+        let valid_error = transport.spawn_tcp("127.0.0.1", 8080).unwrap_err();
+        assert_eq!(valid_error.code, ErrorCode::Io);
     }
 }

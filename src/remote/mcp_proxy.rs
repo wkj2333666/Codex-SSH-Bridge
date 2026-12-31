@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -18,12 +18,16 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{BridgeError, BridgeResult, ErrorCode};
 use crate::mcp::stdio::{FrameEvent, FrameReader, serialize_json_line};
 use crate::mcp::{RequestId, method_not_found_response, parse_strict_json, result_response};
+use crate::output::InternalSpoolOwner;
 use crate::quote::shell_word;
-use crate::ssh::ForwardTransport;
+use crate::ssh::{FixedOperationKind, FixedRunRequest, ForwardTransport, RootedPathInputs};
 
 use super::mcp_config::{self, DiscoveredMcpServer, RemoteMcpTransportKind};
+use super::mcp_http::{HttpMcpSession, HttpSessionConfig};
+use super::protocol::parse_u64;
 use super::{
-    RemoteBridge, RemoteContext, absolute_path_required, attach_remote_context, validate_path,
+    RemoteBridge, RemoteContext, absolute_path_required, attach_fixed_result_context,
+    attach_remote_context, validate_path,
 };
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
@@ -37,6 +41,7 @@ const PRE_READY_LINES: usize = 256;
 const MAX_TOOL_PAGES: usize = 64;
 const MAX_TOOLS: usize = 4096;
 const WRITER_CAPACITY: usize = 32;
+const ENV_RESOLVE_STDOUT_LIMIT: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -312,6 +317,328 @@ fn valid_env_key(key: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+// Resolve ONLY the named environment variables on the remote host without
+// writing values to /tmp or passing them in command arguments. Redirect stdout
+// to stderr before running the user's login shell so startup banners cannot
+// corrupt the NUL-delimited protocol on descriptor 3.
+const RESOLVE_ENV_SCRIPT: &str = r#"
+set +x +v
+for __mcp_name in "$@"; do
+    case $__mcp_name in
+        ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2 ;;
+    esac
+done
+exec 3>&1
+exec 1>&2
+
+__mcp_emit='
+set +x +v
+for __mcp_name in "$@"; do
+    eval "__mcp_set=\${$__mcp_name+1}"
+    if [ -n "$__mcp_set" ]; then
+        eval "__mcp_val=\${$__mcp_name}"
+        __mcp_len=$(LC_ALL=C; export LC_ALL; printf "%s" "${#__mcp_val}")
+        printf "SET\000%s\000%s\000%s" "$__mcp_name" "$__mcp_len" "$__mcp_val" >&3
+    else
+        printf "UNSET\000%s\000" "$__mcp_name" >&3
+    fi
+done
+'
+
+__mcp_shell=${SHELL-}
+if [ -z "$__mcp_shell" ] && command -v getent >/dev/null 2>&1; then
+    __mcp_passwd=$(getent passwd "$(id -u)") && __mcp_shell=${__mcp_passwd##*:}
+fi
+__mcp_shell_base=${__mcp_shell##*/}
+case $__mcp_shell_base in
+    sh|bash|dash|ash|ksh|mksh|zsh)
+        if [ -x "$__mcp_shell" ]; then
+            "$__mcp_shell" -lc '__mcp_s=$1; shift; exec sh -c "$__mcp_s" _ "$@"' _ "$__mcp_emit" "$@" </dev/null && exit 0
+        fi
+        ;;
+esac
+sh -c "$__mcp_emit" _ "$@" </dev/null
+"#;
+
+fn has_invalid_header_chars(value: &str) -> bool {
+    value.contains(['\r', '\n', '\0'])
+}
+
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_graphic()
+                && !matches!(
+                    byte,
+                    b'(' | b')'
+                        | b'<'
+                        | b'>'
+                        | b'@'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'='
+                        | b'{'
+                        | b'}'
+                )
+        })
+}
+
+fn has_authorization_header(headers: &BTreeMap<String, String>) -> bool {
+    headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("authorization"))
+}
+
+fn insert_header_case_insensitive(
+    headers: &mut BTreeMap<String, String>,
+    name: String,
+    value: String,
+) {
+    let existing: Vec<String> = headers
+        .keys()
+        .filter(|key| key.eq_ignore_ascii_case(&name))
+        .cloned()
+        .collect();
+    for key in existing {
+        headers.remove(&key);
+    }
+    headers.insert(name, value);
+}
+
+fn collect_requested_env_vars(server: &DiscoveredMcpServer) -> BridgeResult<Vec<String>> {
+    let mut names = BTreeSet::new();
+    for env_var in server.env_headers.values() {
+        if !valid_env_key(env_var) {
+            return Err(BridgeError::invalid_config(
+                "remote MCP header references an invalid environment variable name",
+            ));
+        }
+        names.insert(env_var.clone());
+    }
+    if let Some(env_var) = server.bearer_token_env_var.as_deref()
+        && !has_authorization_header(&server.headers)
+        && !has_authorization_header(&server.env_headers)
+    {
+        if !valid_env_key(env_var) {
+            return Err(BridgeError::invalid_config(
+                "remote MCP bearer token references an invalid environment variable name",
+            ));
+        }
+        names.insert(env_var.to_owned());
+    }
+    Ok(names.into_iter().collect())
+}
+
+fn nul_field<'a>(bytes: &mut &'a [u8]) -> BridgeResult<&'a [u8]> {
+    let end = memchr::memchr(0, bytes)
+        .ok_or_else(|| protocol_error("remote MCP environment field is not NUL terminated"))?;
+    let (value, rest) = bytes.split_at(end);
+    *bytes = &rest[1..];
+    Ok(value)
+}
+
+fn parse_resolved_env_vars(
+    mut bytes: &[u8],
+    requested: &[String],
+) -> BridgeResult<BTreeMap<String, String>> {
+    let expected: HashSet<&str> = requested.iter().map(String::as_str).collect();
+    let mut values = BTreeMap::new();
+    let mut seen = HashSet::new();
+    while !bytes.is_empty() {
+        match nul_field(&mut bytes)? {
+            b"SET" => {
+                let name = std::str::from_utf8(nul_field(&mut bytes)?).map_err(|_| {
+                    protocol_error("remote MCP environment variable name is invalid")
+                })?;
+                if !expected.contains(name) {
+                    return Err(protocol_error(
+                        "remote MCP environment response named an unexpected variable",
+                    ));
+                }
+                if !seen.insert(name.to_owned()) {
+                    return Err(protocol_error(
+                        "remote MCP environment response repeated a variable",
+                    ));
+                }
+                let len = parse_u64(nul_field(&mut bytes)?)?;
+                let len = usize::try_from(len).map_err(|_| {
+                    protocol_error("remote MCP environment value length is invalid")
+                })?;
+                let (val_bytes, rest) = bytes
+                    .split_at_checked(len)
+                    .ok_or_else(|| protocol_error("remote MCP environment value is incomplete"))?;
+                bytes = rest;
+                if val_bytes.is_empty() {
+                    return Err(BridgeError::invalid_config(format!(
+                        "remote MCP environment variable '{name}' is unset or empty on the remote host"
+                    )));
+                }
+                if val_bytes.contains(&0) {
+                    return Err(BridgeError::invalid_config(format!(
+                        "remote MCP environment variable '{name}' contains invalid header characters"
+                    )));
+                }
+                let val = std::str::from_utf8(val_bytes).map_err(|_| {
+                    BridgeError::invalid_config(format!(
+                        "remote MCP environment variable '{name}' is not valid UTF-8"
+                    ))
+                })?;
+                if has_invalid_header_chars(val) {
+                    return Err(BridgeError::invalid_config(format!(
+                        "remote MCP environment variable '{name}' contains invalid header characters"
+                    )));
+                }
+                values.insert(name.to_owned(), val.to_owned());
+            }
+            b"UNSET" => {
+                let name = std::str::from_utf8(nul_field(&mut bytes)?).map_err(|_| {
+                    protocol_error("remote MCP environment variable name is invalid")
+                })?;
+                if !expected.contains(name) {
+                    return Err(protocol_error(
+                        "remote MCP environment response named an unexpected variable",
+                    ));
+                }
+                if !seen.insert(name.to_owned()) {
+                    return Err(protocol_error(
+                        "remote MCP environment response repeated a variable",
+                    ));
+                }
+                return Err(BridgeError::invalid_config(format!(
+                    "remote MCP environment variable '{name}' is unset or empty on the remote host"
+                )));
+            }
+            _ => {
+                return Err(protocol_error(
+                    "remote MCP environment record type is invalid",
+                ));
+            }
+        }
+    }
+    if seen.len() != expected.len() {
+        return Err(protocol_error(
+            "remote MCP environment response is incomplete",
+        ));
+    }
+    Ok(values)
+}
+
+fn apply_resolved_env_headers(
+    headers: &mut BTreeMap<String, String>,
+    env_headers: &BTreeMap<String, String>,
+    bearer_token_env_var: Option<&str>,
+    resolved: &BTreeMap<String, String>,
+) -> BridgeResult<()> {
+    for (header_name, env_var) in env_headers {
+        if !valid_header_name(header_name) {
+            return Err(BridgeError::invalid_config(
+                "remote MCP header name is invalid",
+            ));
+        }
+        let val = resolved
+            .get(env_var)
+            .filter(|val| !val.is_empty())
+            .ok_or_else(|| {
+                BridgeError::invalid_config(format!(
+                    "remote MCP environment variable '{env_var}' is unset or empty on the remote host"
+                ))
+            })?;
+        if has_invalid_header_chars(val) {
+            return Err(BridgeError::invalid_config(format!(
+                "remote MCP environment variable '{env_var}' contains invalid header characters"
+            )));
+        }
+        insert_header_case_insensitive(headers, header_name.clone(), val.clone());
+    }
+    if let Some(env_var) = bearer_token_env_var
+        && !has_authorization_header(headers)
+    {
+        let val = resolved
+            .get(env_var)
+            .filter(|val| !val.is_empty())
+            .ok_or_else(|| {
+                BridgeError::invalid_config(format!(
+                    "remote MCP environment variable '{env_var}' is unset or empty on the remote host"
+                ))
+            })?;
+        if has_invalid_header_chars(val) {
+            return Err(BridgeError::invalid_config(format!(
+                "remote MCP environment variable '{env_var}' contains invalid header characters"
+            )));
+        }
+        headers.insert("Authorization".to_owned(), format!("Bearer {val}"));
+    }
+    Ok(())
+}
+
+async fn resolve_remote_env_vars(
+    bridge: &RemoteBridge,
+    host: &str,
+    requested: &[String],
+    cancel: &CancellationToken,
+) -> BridgeResult<BTreeMap<String, String>> {
+    let owner = InternalSpoolOwner::new();
+    let result = bridge
+        .execute_readonly_fixed(
+            FixedRunRequest {
+                kind: FixedOperationKind::ReadOnlyInMemory,
+                host: host.to_owned(),
+                script: RESOLVE_ENV_SCRIPT,
+                args: requested.to_vec(),
+                stdin: None,
+                rooted_paths: RootedPathInputs::default(),
+                required_capabilities: &[],
+                stdout_limit: ENV_RESOLVE_STDOUT_LIMIT,
+                stderr_limit: 16 * 1024,
+                timeout: Duration::from_millis(bridge.runner.config().limits().command_timeout_ms),
+                cleanup: owner.registration(),
+            },
+            cancel.clone(),
+        )
+        .await?;
+    let attach = |error| attach_fixed_result_context(error, host, &result);
+    let bytes = result
+        .in_memory_stdout
+        .as_deref()
+        .ok_or_else(|| attach(protocol_error("remote MCP environment capture is missing")))?;
+    parse_resolved_env_vars(bytes, requested).map_err(attach)
+}
+
+async fn resolve_http_headers(
+    bridge: &RemoteBridge,
+    host: &str,
+    server: &DiscoveredMcpServer,
+    cancel: &CancellationToken,
+) -> BridgeResult<BTreeMap<String, String>> {
+    let mut headers = BTreeMap::new();
+    for (name, value) in &server.headers {
+        if !valid_header_name(name) || has_invalid_header_chars(value) {
+            return Err(BridgeError::invalid_config(
+                "remote MCP HTTP header contains invalid characters",
+            ));
+        }
+        headers.insert(name.clone(), value.clone());
+    }
+    let requested = collect_requested_env_vars(server)?;
+    if !requested.is_empty() {
+        let resolved = resolve_remote_env_vars(bridge, host, &requested, cancel).await?;
+        apply_resolved_env_headers(
+            &mut headers,
+            &server.env_headers,
+            server.bearer_token_env_var.as_deref(),
+            &resolved,
+        )?;
+    }
+    Ok(headers)
+}
+
 #[derive(Default)]
 struct StderrTail {
     bytes: VecDeque<u8>,
@@ -392,8 +719,55 @@ struct ManagerState {
 #[derive(Default)]
 struct SessionSlot {
     startup: Arc<AsyncMutex<()>>,
-    process: Option<Arc<McpProcess>>,
+    backend: Option<SessionBackend>,
     session: Option<Arc<Session>>,
+}
+
+#[derive(Clone)]
+enum SessionBackend {
+    Stdio(Arc<McpProcess>),
+    Http(Arc<HttpMcpSession>),
+}
+
+impl SessionBackend {
+    fn live(&self) -> bool {
+        match self {
+            Self::Stdio(process) => process.io.live(),
+            Self::Http(http) => http.live(),
+        }
+    }
+
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Stdio(left), Self::Stdio(right)) => Arc::ptr_eq(left, right),
+            (Self::Http(left), Self::Http(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+
+    fn is_stdio_io(&self, io: &Arc<ProcessIo>) -> bool {
+        matches!(self, Self::Stdio(process) if Arc::ptr_eq(&process.io, io))
+    }
+
+    fn cancel_stdio(&self) {
+        if let Self::Stdio(process) = self {
+            process.io.stop.cancel();
+        }
+    }
+
+    fn closed_error(&self) -> BridgeError {
+        match self {
+            Self::Stdio(process) => process.io.closed_error(),
+            Self::Http(_) => BridgeError::new(CLOSED.0, CLOSED.1, false),
+        }
+    }
+
+    async fn close(&self) {
+        match self {
+            Self::Stdio(process) => process.close().await,
+            Self::Http(http) => http.close().await,
+        }
+    }
 }
 
 struct ProcessLaunch {
@@ -403,8 +777,13 @@ struct ProcessLaunch {
     transport: Option<ForwardTransport>,
 }
 
+enum LaunchBackend {
+    Stdio(Box<ProcessLaunch>),
+    Http(Arc<HttpMcpSession>),
+}
+
 struct Launch {
-    process: ProcessLaunch,
+    backend: LaunchBackend,
     context: RemoteContext,
     warnings: Vec<String>,
     startup_timeout_ms: Option<u64>,
@@ -431,8 +810,6 @@ struct ProcessIo {
 struct ProcessState {
     error: Option<BridgeError>,
     pending: HashMap<u64, Reply>,
-    users: usize,
-    last_used: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -474,8 +851,6 @@ impl McpProcess {
             state: Mutex::new(ProcessState {
                 error: None,
                 pending: HashMap::new(),
-                users: 0,
-                last_used: Instant::now(),
             }),
             writer,
             stderr: Arc::new(Mutex::new(StderrTail::default())),
@@ -502,12 +877,12 @@ impl McpProcess {
                 let mut state = registry.lock().expect("MCP registry poisoned");
                 if let Some(slot) = state.slots.get_mut(&key)
                     && slot
-                        .process
+                        .backend
                         .as_ref()
-                        .is_some_and(|process| Arc::ptr_eq(&process.io, &supervisor_io))
+                        .is_some_and(|backend| backend.is_stdio_io(&supervisor_io))
                 {
                     slot.session = None;
-                    slot.process = None;
+                    slot.backend = None;
                 }
             }
         });
@@ -855,8 +1230,25 @@ async fn dispatch_message(message: Value, io: &ProcessIo) -> Result<(), Failure>
     Ok(())
 }
 
+struct SessionUsage {
+    users: usize,
+    last_used: Instant,
+    expired: bool,
+}
+
+impl SessionUsage {
+    fn new() -> Self {
+        Self {
+            users: 0,
+            last_used: Instant::now(),
+            expired: false,
+        }
+    }
+}
+
 struct Session {
-    process: Arc<McpProcess>,
+    backend: SessionBackend,
+    usage: Mutex<SessionUsage>,
     context: RemoteContext,
     warnings: Vec<String>,
     instructions: Option<String>,
@@ -869,19 +1261,65 @@ struct SessionLease(Arc<Session>);
 
 impl Session {
     fn acquire(self: &Arc<Self>) -> Option<SessionLease> {
-        let mut state = self.process.io.state.lock().expect("MCP requests poisoned");
-        if !self.process.io.live() {
+        let mut usage = self.usage.lock().expect("MCP session usage poisoned");
+        if usage.expired || !self.backend.live() {
             return None;
         }
-        state.users += 1;
-        state.last_used = Instant::now();
+        usage.users += 1;
+        usage.last_used = Instant::now();
         Some(SessionLease(Arc::clone(self)))
     }
 
-    fn expire_if_idle(&self, ttl: Duration) {
-        let state = self.process.io.state.lock().expect("MCP requests poisoned");
-        if state.users == 0 && state.last_used.elapsed() >= ttl {
-            self.process.io.stop.cancel();
+    fn live(&self) -> bool {
+        let usage = self.usage.lock().expect("MCP session usage poisoned");
+        !usage.expired && self.backend.live()
+    }
+
+    fn expire_if_idle(&self, ttl: Duration) -> bool {
+        let mut usage = self.usage.lock().expect("MCP session usage poisoned");
+        if usage.expired || usage.users > 0 {
+            return false;
+        }
+        if !self.backend.live() || usage.last_used.elapsed() >= ttl {
+            usage.expired = true;
+            self.backend.cancel_stdio();
+            return true;
+        }
+        false
+    }
+
+    fn mark_expired(&self) -> bool {
+        let mut usage = self.usage.lock().expect("MCP session usage poisoned");
+        let was_live = !usage.expired && self.backend.live();
+        usage.expired = true;
+        self.backend.cancel_stdio();
+        was_live
+    }
+
+    fn closed_error(&self) -> BridgeError {
+        self.backend.closed_error()
+    }
+
+    #[cfg(all(test, unix))]
+    fn stdio_process(&self) -> &Arc<McpProcess> {
+        match &self.backend {
+            SessionBackend::Stdio(process) => process,
+            SessionBackend::Http(_) => panic!("expected stdio MCP session"),
+        }
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: &CancellationToken,
+        duration: Duration,
+    ) -> BridgeResult<Value> {
+        match &self.backend {
+            SessionBackend::Stdio(process) => {
+                process.io.request(method, params, cancel, duration).await
+            }
+            SessionBackend::Http(http) => http.request(method, params, cancel, duration).await,
         }
     }
 
@@ -895,16 +1333,30 @@ impl Session {
             () = cancel.cancelled() => return Err(cancelled()),
             catalog = self.catalog.lock() => catalog,
         };
-        let io = &self.process.io;
-        if !io.live() {
-            io.failed.cancelled().await;
-            return Err(io.closed_error());
-        }
-        if refresh || catalog.revision != io.catalog_revision.load(Ordering::Acquire) {
-            let updated = fetch_tools(io, cancel).await?;
-            self.tool_count
-                .store(updated.tools.len(), Ordering::Relaxed);
-            *catalog = updated;
+        match &self.backend {
+            SessionBackend::Stdio(process) => {
+                let io = &process.io;
+                if !io.live() {
+                    io.failed.cancelled().await;
+                    return Err(io.closed_error());
+                }
+                if refresh || catalog.revision != io.catalog_revision.load(Ordering::Acquire) {
+                    let updated = fetch_tools(io, cancel).await?;
+                    self.tool_count
+                        .store(updated.tools.len(), Ordering::Relaxed);
+                    *catalog = updated;
+                }
+            }
+            SessionBackend::Http(http) => {
+                if !http.live() {
+                    return Err(BridgeError::new(CLOSED.0, CLOSED.1, false));
+                }
+                if refresh || catalog.revision != http.catalog_revision() {
+                    let (tools, revision) = http.fetch_tools(cancel).await?;
+                    self.tool_count.store(tools.len(), Ordering::Relaxed);
+                    *catalog = ToolCatalog { tools, revision };
+                }
+            }
         }
         Ok(catalog)
     }
@@ -912,15 +1364,9 @@ impl Session {
 
 impl Drop for SessionLease {
     fn drop(&mut self) {
-        let mut state = self
-            .0
-            .process
-            .io
-            .state
-            .lock()
-            .expect("MCP requests poisoned");
-        state.users -= 1;
-        state.last_used = Instant::now();
+        let mut usage = self.0.usage.lock().expect("MCP session usage poisoned");
+        usage.users -= 1;
+        usage.last_used = Instant::now();
     }
 }
 
@@ -1098,14 +1544,24 @@ impl RemoteMcpManager {
             if let Some(session) = slot.session.as_ref().and_then(Session::acquire) {
                 return Ok(session);
             }
-            slot.process.clone()
+            slot.backend.clone()
         };
-        if let Some(process) = previous {
-            process.close().await;
+        if let Some(previous) = previous {
+            previous.close().await;
+            let mut manager = self.registry.lock().expect("MCP registry poisoned");
+            if let Some(slot) = manager.slots.get_mut(key)
+                && slot
+                    .backend
+                    .as_ref()
+                    .is_some_and(|current| current.ptr_eq(&previous))
+            {
+                slot.session = None;
+                slot.backend = None;
+            }
         }
 
         let Launch {
-            process,
+            backend,
             context,
             warnings,
             startup_timeout_ms,
@@ -1116,76 +1572,127 @@ impl RemoteMcpManager {
             () = self.stop.cancelled() => return Err(cancelled()),
             result = launch() => result?,
         };
-        let process = {
-            let mut manager = self.registry.lock().expect("MCP registry poisoned");
-            let process = Arc::new(McpProcess::spawn(
-                process,
-                Arc::downgrade(&self.registry),
-                key.clone(),
-            )?);
-            manager
-                .slots
-                .get_mut(key)
-                .expect("MCP startup slot present")
-                .process = Some(Arc::clone(&process));
-            process
-        };
-        // A dropped startup closes its unpublished process. The registry and
-        // supervisor track it through cleanup while the next starter waits.
-        let startup_cleanup = process.io.stop.clone().drop_guard();
-        let initialized = tokio::select! {
-            biased;
-            result = timeout(
-                Duration::from_millis(startup_timeout_ms.unwrap_or(STARTUP_TIMEOUT_MS)),
-                initialize(&process.io, cancel),
-            ) => result.unwrap_or_else(|_| Err(process.io.diagnostic(STARTUP_TIMEOUT))),
-            () = cancel.cancelled() => Err(cancelled()),
-            () = self.stop.cancelled() => Err(cancelled()),
-        };
-        let (instructions, catalog) = match initialized {
-            Ok(initialized) => initialized,
-            Err(error) => {
-                process.close().await;
-                return Err(attach_remote_context(error, &context));
-            }
-        };
-        let tool_count = AtomicUsize::new(catalog.tools.len());
-        let session = Arc::new(Session {
-            process,
-            context,
-            warnings,
-            instructions,
-            tool_timeout_ms,
-            catalog: AsyncMutex::new(catalog),
-            tool_count,
-        });
-        let lease = {
-            let mut manager = self.registry.lock().expect("MCP registry poisoned");
-            let lease = if self.stop.is_cancelled() {
-                None
-            } else {
-                session.acquire()
-            };
-            if lease.is_some() {
-                manager
-                    .slots
-                    .get_mut(key)
-                    .expect("MCP startup slot present")
-                    .session = Some(Arc::clone(&session));
-            }
-            lease
-        };
-        let _stop = startup_cleanup.disarm();
-        match lease {
-            Some(lease) => Ok(lease),
-            None => {
-                session.process.close().await;
-                let error = if self.stop.is_cancelled() {
-                    cancelled()
-                } else {
-                    session.process.io.closed_error()
+        match backend {
+            LaunchBackend::Stdio(process_launch) => {
+                let process = {
+                    let mut manager = self.registry.lock().expect("MCP registry poisoned");
+                    let process = Arc::new(McpProcess::spawn(
+                        *process_launch,
+                        Arc::downgrade(&self.registry),
+                        key.clone(),
+                    )?);
+                    manager
+                        .slots
+                        .get_mut(key)
+                        .expect("MCP startup slot present")
+                        .backend = Some(SessionBackend::Stdio(Arc::clone(&process)));
+                    process
                 };
-                Err(attach_remote_context(error, &session.context))
+                // A dropped startup closes its unpublished process. The registry and
+                // supervisor track it through cleanup while the next starter waits.
+                let startup_cleanup = process.io.stop.clone().drop_guard();
+                let initialized = tokio::select! {
+                    biased;
+                    result = timeout(
+                        Duration::from_millis(startup_timeout_ms.unwrap_or(STARTUP_TIMEOUT_MS)),
+                        initialize(&process.io, cancel),
+                    ) => result.unwrap_or_else(|_| Err(process.io.diagnostic(STARTUP_TIMEOUT))),
+                    () = cancel.cancelled() => Err(cancelled()),
+                    () = self.stop.cancelled() => Err(cancelled()),
+                };
+                let (instructions, catalog) = match initialized {
+                    Ok(initialized) => initialized,
+                    Err(error) => {
+                        process.close().await;
+                        return Err(attach_remote_context(error, &context));
+                    }
+                };
+                let tool_count = AtomicUsize::new(catalog.tools.len());
+                let session = Arc::new(Session {
+                    backend: SessionBackend::Stdio(process),
+                    usage: Mutex::new(SessionUsage::new()),
+                    context,
+                    warnings,
+                    instructions,
+                    tool_timeout_ms,
+                    catalog: AsyncMutex::new(catalog),
+                    tool_count,
+                });
+                let lease = {
+                    let mut manager = self.registry.lock().expect("MCP registry poisoned");
+                    let lease = if self.stop.is_cancelled() {
+                        None
+                    } else {
+                        session.acquire()
+                    };
+                    if lease.is_some() {
+                        manager
+                            .slots
+                            .get_mut(key)
+                            .expect("MCP startup slot present")
+                            .session = Some(Arc::clone(&session));
+                    }
+                    lease
+                };
+                let _stop = startup_cleanup.disarm();
+                match lease {
+                    Some(lease) => Ok(lease),
+                    None => {
+                        session.backend.close().await;
+                        let error = if self.stop.is_cancelled() {
+                            cancelled()
+                        } else {
+                            session.closed_error()
+                        };
+                        Err(attach_remote_context(error, &session.context))
+                    }
+                }
+            }
+            LaunchBackend::Http(http) => {
+                let instructions = http.instructions().map(str::to_owned);
+                let tool_timeout_ms = http.tool_timeout_ms().or(tool_timeout_ms);
+                let tools = http.initial_tools();
+                let revision = http.catalog_revision();
+                let tool_count = AtomicUsize::new(tools.len());
+                let session = Arc::new(Session {
+                    backend: SessionBackend::Http(Arc::clone(&http)),
+                    usage: Mutex::new(SessionUsage::new()),
+                    context,
+                    warnings,
+                    instructions,
+                    tool_timeout_ms,
+                    catalog: AsyncMutex::new(ToolCatalog { tools, revision }),
+                    tool_count,
+                });
+                let lease = {
+                    let mut manager = self.registry.lock().expect("MCP registry poisoned");
+                    let lease = if self.stop.is_cancelled() {
+                        None
+                    } else {
+                        session.acquire()
+                    };
+                    if lease.is_some() {
+                        let slot = manager
+                            .slots
+                            .get_mut(key)
+                            .expect("MCP startup slot present");
+                        slot.backend = Some(SessionBackend::Http(http));
+                        slot.session = Some(Arc::clone(&session));
+                    }
+                    lease
+                };
+                match lease {
+                    Some(lease) => Ok(lease),
+                    None => {
+                        session.backend.close().await;
+                        let error = if self.stop.is_cancelled() {
+                            cancelled()
+                        } else {
+                            session.closed_error()
+                        };
+                        Err(attach_remote_context(error, &session.context))
+                    }
+                }
             }
         }
     }
@@ -1197,7 +1704,7 @@ impl RemoteMcpManager {
             .slots
             .get(&(host.to_owned(), server.to_owned()))
             .and_then(|slot| slot.session.as_ref())
-            .filter(|session| session.process.io.live())
+            .filter(|session| session.live())
             .map(|session| session.tool_count.load(Ordering::Relaxed))
     }
 
@@ -1216,18 +1723,33 @@ impl RemoteMcpManager {
         let mut closed = Vec::new();
         for (key, startup) in slots {
             let _guard = startup.lock().await;
-            let process = self
-                .registry
-                .lock()
-                .expect("MCP registry poisoned")
-                .slots
-                .get(&key)
-                .and_then(|slot| slot.process.clone());
-            if let Some(process) = process {
-                if process.io.live() {
-                    closed.push(key.1);
+            let target = {
+                let manager = self.registry.lock().expect("MCP registry poisoned");
+                manager.slots.get(&key).and_then(|slot| {
+                    let was_live = slot.session.as_ref().map_or_else(
+                        || slot.backend.as_ref().is_some_and(SessionBackend::live),
+                        |session| session.mark_expired(),
+                    );
+                    slot.backend
+                        .as_ref()
+                        .map(|backend| (backend.clone(), was_live))
+                })
+            };
+            if let Some((backend, was_live)) = target {
+                if was_live {
+                    closed.push(key.1.clone());
                 }
-                process.close().await;
+                backend.close().await;
+                let mut manager = self.registry.lock().expect("MCP registry poisoned");
+                if let Some(slot) = manager.slots.get_mut(&key)
+                    && slot
+                        .backend
+                        .as_ref()
+                        .is_some_and(|current| current.ptr_eq(&backend))
+                {
+                    slot.session = None;
+                    slot.backend = None;
+                }
             }
         }
         closed.sort_unstable();
@@ -1243,8 +1765,10 @@ impl RemoteMcpManager {
                 .slots
                 .values()
                 .map(|slot| {
-                    if let Some(process) = &slot.process {
-                        process.io.stop.cancel();
+                    if let Some(session) = &slot.session {
+                        session.mark_expired();
+                    } else if let Some(backend) = &slot.backend {
+                        backend.cancel_stdio();
                     }
                     Arc::clone(&slot.startup)
                 })
@@ -1253,17 +1777,20 @@ impl RemoteMcpManager {
         for startup in startups {
             drop(startup.lock().await);
         }
-        let (processes, reaper) = {
+        let (backends, reaper) = {
             let mut manager = self.registry.lock().expect("MCP registry poisoned");
-            let processes: Vec<_> = manager
+            let backends: Vec<_> = manager
                 .slots
-                .values()
-                .filter_map(|slot| slot.process.clone())
+                .values_mut()
+                .filter_map(|slot| {
+                    slot.session = None;
+                    slot.backend.take()
+                })
                 .collect();
-            (processes, manager.reaper.take())
+            (backends, manager.reaper.take())
         };
-        for process in processes {
-            process.close().await;
+        for backend in backends {
+            backend.close().await;
         }
         if let Some(reaper) = reaper {
             let _ = reaper.await;
@@ -1275,12 +1802,12 @@ impl Drop for RemoteMcpManager {
     fn drop(&mut self) {
         self.stop.cancel();
         let manager = self.registry.lock().expect("MCP registry poisoned");
-        for process in manager
+        for backend in manager
             .slots
             .values()
-            .filter_map(|slot| slot.process.as_ref())
+            .filter_map(|slot| slot.backend.as_ref())
         {
-            process.io.stop.cancel();
+            backend.cancel_stdio();
         }
     }
 }
@@ -1298,13 +1825,47 @@ async fn reap_idle(registry: Weak<Registry>, stop: CancellationToken, ttl: Durat
         let Some(registry) = registry.upgrade() else {
             return;
         };
-        let mut manager = registry.lock().expect("MCP registry poisoned");
-        manager.slots.retain(|_, slot| {
-            if let Some(session) = &slot.session {
-                session.expire_if_idle(ttl);
+        let expired = {
+            let mut manager = registry.lock().expect("MCP registry poisoned");
+            let mut expired = Vec::new();
+            for (key, slot) in &manager.slots {
+                if let Some(session) = &slot.session
+                    && session.expire_if_idle(ttl)
+                {
+                    expired.push((key.clone(), session.backend.clone()));
+                }
             }
-            slot.process.is_some() || Arc::strong_count(&slot.startup) > 1
-        });
+            manager
+                .slots
+                .retain(|_, slot| slot.backend.is_some() || Arc::strong_count(&slot.startup) > 1);
+            expired
+        };
+        if !expired.is_empty() {
+            let mut closing = JoinSet::new();
+            for (key, backend) in expired {
+                closing.spawn(async move {
+                    backend.close().await;
+                    (key, backend)
+                });
+            }
+            while let Some(finished) = closing.join_next().await {
+                if let Ok((key, backend)) = finished {
+                    let mut manager = registry.lock().expect("MCP registry poisoned");
+                    if let Some(slot) = manager.slots.get_mut(&key)
+                        && slot
+                            .backend
+                            .as_ref()
+                            .is_some_and(|current| current.ptr_eq(&backend))
+                    {
+                        slot.session = None;
+                        slot.backend = None;
+                    }
+                    manager.slots.retain(|_, slot| {
+                        slot.backend.is_some() || Arc::strong_count(&slot.startup) > 1
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -1329,32 +1890,72 @@ async fn launch_remote(
     });
     let result = async {
         let server = server?;
-        if server.transport != RemoteMcpTransportKind::Stdio {
-            return Err(BridgeError::invalid_argument(
-                "remote MCP supports stdio servers. For a localhost HTTP or SSE endpoint, use remote_forward_port.",
-            ));
+        match server.transport {
+            RemoteMcpTransportKind::Stdio => {
+                let bootstrap = Bootstrap::new(server, cwd)?;
+                let command = format!("exec sh -c {}", shell_word(BOOTSTRAP)?);
+                let transport = bridge
+                    .runner
+                    .prepare_forward_transport(host, cancel)
+                    .await?;
+                context.physical_root = transport.physical_root().to_owned();
+                let child = transport.spawn_command(&command)?;
+                let secrets = server
+                    .env
+                    .values()
+                    .filter(|value| value.len() >= 4)
+                    .cloned()
+                    .collect();
+                Ok((
+                    LaunchBackend::Stdio(Box::new(ProcessLaunch {
+                        child,
+                        bootstrap: Some(bootstrap),
+                        secrets,
+                        transport: Some(transport),
+                    })),
+                    server.startup_timeout_ms,
+                    server.tool_timeout_ms,
+                ))
+            }
+            RemoteMcpTransportKind::Http | RemoteMcpTransportKind::Sse => {
+                let url = server
+                    .url
+                    .as_deref()
+                    .filter(|url| !url.is_empty())
+                    .ok_or_else(|| BridgeError::invalid_config("remote MCP HTTP URL is missing"))?
+                    .to_owned();
+                let headers = resolve_http_headers(bridge, host, server, cancel).await?;
+                let transport = bridge
+                    .runner
+                    .prepare_forward_transport(host, cancel)
+                    .await?;
+                context.physical_root = transport.physical_root().to_owned();
+                let http_session = HttpMcpSession::connect(
+                    transport,
+                    HttpSessionConfig {
+                        url,
+                        transport: server.transport,
+                        explicit_transport: server.explicit_transport,
+                        headers,
+                        startup_timeout_ms: server.startup_timeout_ms,
+                        tool_timeout_ms: server.tool_timeout_ms,
+                    },
+                    cancel,
+                )
+                .await?;
+                Ok((
+                    LaunchBackend::Http(Arc::new(http_session)),
+                    server.startup_timeout_ms,
+                    server.tool_timeout_ms,
+                ))
+            }
         }
-        let bootstrap = Bootstrap::new(server, cwd)?;
-        let command = format!("exec sh -c {}", shell_word(BOOTSTRAP)?);
-        let transport = bridge.runner.prepare_forward_transport(host, cancel).await?;
-        context.physical_root = transport.physical_root().to_owned();
-        let child = transport.spawn_command(&command)?;
-        let secrets = server
-            .env
-            .values()
-            .filter(|value| value.len() >= 4)
-            .cloned()
-            .collect();
-        Ok((
-            ProcessLaunch { child, bootstrap: Some(bootstrap), secrets, transport: Some(transport) },
-            server.startup_timeout_ms,
-            server.tool_timeout_ms,
-        ))
-    }.await;
-    let (process, startup_timeout_ms, tool_timeout_ms) =
+    }
+    .await;
+    let (backend, startup_timeout_ms, tool_timeout_ms) =
         result.map_err(|error| attach_remote_context(error, &context))?;
     Ok(Launch {
-        process,
+        backend,
         context,
         warnings,
         startup_timeout_ms,
@@ -1427,7 +2028,7 @@ pub(super) async fn list(
                 RemoteMcpServerSummary {
                     name: server.name,
                     transport: server.transport,
-                    supported: server.transport == RemoteMcpTransportKind::Stdio,
+                    supported: true,
                     source: server.source,
                     state: if tool_count.is_some() {
                         "running"
@@ -1570,8 +2171,6 @@ pub(super) async fn call(
             .unwrap_or(TOOL_TIMEOUT_MS),
     );
     let reply = session
-        .process
-        .io
         .request(
             "tools/call",
             json!({ "name": tool, "arguments": arguments }),
@@ -1805,12 +2404,12 @@ if mode == "ignore_eof":
             .spawn()
             .expect("spawn local mock MCP server");
         Launch {
-            process: ProcessLaunch {
+            backend: LaunchBackend::Stdio(Box::new(ProcessLaunch {
                 child,
                 bootstrap: None,
                 secrets: vec!["SECRET_TOKEN".into(), "private-secret".into()],
                 transport: None,
-            },
+            })),
             context: context(),
             warnings: Vec::new(),
             startup_timeout_ms: Some(TEST_TIMEOUT.as_millis() as u64),
@@ -1839,8 +2438,6 @@ if mode == "ignore_eof":
     ) -> BridgeResult<Value> {
         lease
             .0
-            .process
-            .io
             .request(
                 "tools/call",
                 json!({ "name": tool, "arguments": args }),
@@ -1957,7 +2554,7 @@ if mode == "ignore_eof":
         timeout(TEST_TIMEOUT, async {
             loop {
                 {
-                    let tail = lease.0.process.io.stderr.lock().unwrap();
+                    let tail = lease.0.stdio_process().io.stderr.lock().unwrap();
                     if tail.sanitized(&[]).ends_with("flood-end") {
                         assert_eq!(tail.bytes.len(), STDERR_LIMIT);
                         assert!(!tail.sanitized(&[]).contains("first line"));
@@ -2044,7 +2641,17 @@ if mode == "ignore_eof":
             "cancelled by bridge caller"
         );
         assert_eq!(status["cancelled"][1]["reason"], "bridge request timed out");
-        assert!(lease.0.process.io.state.lock().unwrap().pending.is_empty());
+        assert!(
+            lease
+                .0
+                .stdio_process()
+                .io
+                .state
+                .lock()
+                .unwrap()
+                .pending
+                .is_empty()
+        );
         manager.shutdown().await;
     }
 
@@ -2071,10 +2678,10 @@ if mode == "ignore_eof":
             assert!(!error.message.contains("private-secret"));
         }
         assert_eq!(manager.tool_count("mock-host", "crashing"), None);
-        first.0.process.close().await;
+        first.0.backend.close().await;
         assert!(
             manager.registry.lock().unwrap().slots[&key]
-                .process
+                .backend
                 .is_none()
         );
         assert!(!pid_is_alive(pid));
@@ -2150,7 +2757,7 @@ if mode == "ignore_eof":
         let idle_manager = RemoteMcpManager::with_idle_timeout(Duration::from_millis(40));
         let idle = start(&idle_manager, &key("idle"), "default").await.unwrap();
         let idle_pid = echo(&idle).await["pid"].as_u64().unwrap();
-        let idle_io = Arc::clone(&idle.0.process.io);
+        let idle_io = Arc::clone(&idle.0.stdio_process().io);
         sleep(Duration::from_millis(90)).await;
         assert!(idle_io.live(), "active lease protects against idle reaping");
         drop(idle);
@@ -2180,11 +2787,16 @@ if mode == "ignore_eof":
         DiscoveredMcpServer {
             name: "bootstrap".into(),
             transport: RemoteMcpTransportKind::Stdio,
+            explicit_transport: false,
             source: "test".into(),
             command: Some(command),
             args,
             env: BTreeMap::new(),
             cwd: None,
+            url: None,
+            headers: BTreeMap::new(),
+            env_headers: BTreeMap::new(),
+            bearer_token_env_var: None,
             startup_timeout_ms: None,
             tool_timeout_ms: None,
         }
@@ -2266,12 +2878,12 @@ for line in sys.stdin:
                 .spawn()
                 .unwrap();
                 Ok(Launch {
-                    process: ProcessLaunch {
+                    backend: LaunchBackend::Stdio(Box::new(ProcessLaunch {
                         child,
                         bootstrap: Some(bootstrap),
                         secrets: vec![environment.clone()],
                         transport: None,
-                    },
+                    })),
                     context: context(),
                     warnings: Vec::new(),
                     startup_timeout_ms: Some(TEST_TIMEOUT.as_millis() as u64),
@@ -2287,7 +2899,7 @@ for line in sys.stdin:
         assert_eq!(result["args"], json!([format!("argument {special}"), ""]));
         assert_eq!(result["path"], path);
         {
-            let tail = lease.0.process.io.stderr.lock().unwrap();
+            let tail = lease.0.stdio_process().io.stderr.lock().unwrap();
             assert!(tail.sanitized(&[]).contains("login banner"));
         }
         manager.shutdown().await;
@@ -2300,10 +2912,12 @@ for line in sys.stdin:
             .get_or_start(&key("no-token"), &CancellationToken::new(), || async {
                 let mut launch = mock_launch("flood");
                 launch.startup_timeout_ms = Some(150);
-                launch.process.bootstrap = Some(Bootstrap {
-                    token: "never printed".into(),
-                    envelope: Vec::new(),
-                });
+                if let LaunchBackend::Stdio(ref mut process) = launch.backend {
+                    process.bootstrap = Some(Bootstrap {
+                        token: "never printed".into(),
+                        envelope: Vec::new(),
+                    });
+                }
                 Ok(launch)
             })
             .await
@@ -2331,5 +2945,223 @@ for line in sys.stdin:
         let error = Bootstrap::new(&config, None).err().unwrap();
         assert_eq!(error.code, ErrorCode::InvalidConfig);
         assert!(!error.message.contains("private-secret"));
+    }
+
+    #[tokio::test]
+    async fn resolve_env_script_reads_login_and_session_env_without_banner_corruption() {
+        let temp = tempfile::tempdir().unwrap();
+        let login_shell = temp.path().join("sh");
+        std::fs::write(
+            &login_shell,
+            "#!/bin/sh\nprintf 'login banner\\n'\nexport LOGIN_SECRET='login-val-é'\nshift\nexec /bin/sh -c \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&login_shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(RESOLVE_ENV_SCRIPT)
+            .arg("codex-ssh-bridge-op")
+            .arg("SESSION_SECRET")
+            .arg("LOGIN_SECRET")
+            .env("SHELL", &login_shell)
+            .env("SESSION_SECRET", "session-val-%s-\\n")
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        let requested = vec!["SESSION_SECRET".to_owned(), "LOGIN_SECRET".to_owned()];
+        let resolved = parse_resolved_env_vars(&output.stdout, &requested).unwrap();
+        assert_eq!(resolved["SESSION_SECRET"], "session-val-%s-\\n");
+        assert_eq!(resolved["LOGIN_SECRET"], "login-val-é");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("login banner"));
+
+        let missing = Command::new("sh")
+            .arg("-c")
+            .arg(RESOLVE_ENV_SCRIPT)
+            .arg("codex-ssh-bridge-op")
+            .arg("UNSET_MCP_TOKEN")
+            .env("SHELL", &login_shell)
+            .env_remove("UNSET_MCP_TOKEN")
+            .output()
+            .await
+            .unwrap();
+        assert!(missing.status.success());
+        let error =
+            parse_resolved_env_vars(&missing.stdout, &["UNSET_MCP_TOKEN".to_owned()]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidConfig);
+        assert!(error.message.contains("UNSET_MCP_TOKEN"));
+    }
+}
+
+#[cfg(test)]
+mod env_header_tests {
+    use super::*;
+
+    fn set_record(buf: &mut Vec<u8>, name: &str, value: &[u8]) {
+        buf.extend_from_slice(format!("SET\0{name}\0{}\0", value.len()).as_bytes());
+        buf.extend_from_slice(value);
+    }
+
+    fn unset_record(buf: &mut Vec<u8>, name: &str) {
+        buf.extend_from_slice(format!("UNSET\0{name}\0").as_bytes());
+    }
+
+    #[test]
+    fn resolves_valid_env_headers_and_bearer_token_and_respects_authorization_override() {
+        let mut wire = Vec::new();
+        set_record(&mut wire, "API_KEY", b"secret-api-key-123");
+        set_record(&mut wire, "BEARER_TOKEN", b"bearer-tok-456");
+        let requested = vec!["API_KEY".to_owned(), "BEARER_TOKEN".to_owned()];
+        let resolved = parse_resolved_env_vars(&wire, &requested).unwrap();
+        assert_eq!(resolved["API_KEY"], "secret-api-key-123");
+        assert_eq!(resolved["BEARER_TOKEN"], "bearer-tok-456");
+
+        let mut headers = BTreeMap::from([
+            ("X-Static".to_owned(), "static-val".to_owned()),
+            ("x-api-key".to_owned(), "old-key".to_owned()),
+        ]);
+        let env_headers = BTreeMap::from([("X-Api-Key".to_owned(), "API_KEY".to_owned())]);
+        apply_resolved_env_headers(&mut headers, &env_headers, Some("BEARER_TOKEN"), &resolved)
+            .unwrap();
+        assert_eq!(
+            headers,
+            BTreeMap::from([
+                (
+                    "Authorization".to_owned(),
+                    "Bearer bearer-tok-456".to_owned()
+                ),
+                ("X-Api-Key".to_owned(), "secret-api-key-123".to_owned()),
+                ("X-Static".to_owned(), "static-val".to_owned()),
+            ])
+        );
+
+        let mut overridden =
+            BTreeMap::from([("authorization".to_owned(), "Custom already-set".to_owned())]);
+        apply_resolved_env_headers(
+            &mut overridden,
+            &BTreeMap::new(),
+            Some("BEARER_TOKEN"),
+            &resolved,
+        )
+        .unwrap();
+        assert_eq!(
+            overridden,
+            BTreeMap::from([("authorization".to_owned(), "Custom already-set".to_owned())])
+        );
+    }
+
+    #[test]
+    fn rejects_unset_or_empty_env_var_without_leaking_other_values() {
+        let mut wire = Vec::new();
+        set_record(&mut wire, "PRESENT_SECRET", b"top-secret-value-xyz");
+        unset_record(&mut wire, "MISSING_API_TOKEN");
+        let error = parse_resolved_env_vars(
+            &wire,
+            &["PRESENT_SECRET".to_owned(), "MISSING_API_TOKEN".to_owned()],
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidConfig);
+        assert!(error.message.contains("MISSING_API_TOKEN"));
+        assert!(!error.message.contains("top-secret-value-xyz"));
+
+        let mut empty_wire = Vec::new();
+        set_record(&mut empty_wire, "EMPTY_API_TOKEN", b"");
+        let error =
+            parse_resolved_env_vars(&empty_wire, &["EMPTY_API_TOKEN".to_owned()]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidConfig);
+        assert!(error.message.contains("EMPTY_API_TOKEN"));
+    }
+
+    #[test]
+    fn rejects_crlf_and_nul_in_resolved_env_header_values_without_leaking_values() {
+        for (var_name, bad_value) in [
+            ("CR_TOKEN", b"secret-tok\rX-Injected: yes".as_slice()),
+            ("LF_TOKEN", b"secret-tok\nX-Injected: yes".as_slice()),
+            ("CRLF_TOKEN", b"secret-tok\r\nX-Injected: yes".as_slice()),
+            ("NUL_TOKEN", b"secret-tok\0X-Injected: yes".as_slice()),
+        ] {
+            let mut wire = Vec::new();
+            set_record(&mut wire, var_name, bad_value);
+            let error = parse_resolved_env_vars(&wire, &[var_name.to_owned()]).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidConfig);
+            assert!(error.message.contains(var_name));
+            assert!(!error.message.contains("secret-tok"));
+            assert!(!error.message.contains("X-Injected"));
+        }
+
+        let mut headers = BTreeMap::new();
+        let env_headers = BTreeMap::from([("X-Token".to_owned(), "BAD_VAL".to_owned())]);
+        let resolved = BTreeMap::from([(
+            "BAD_VAL".to_owned(),
+            "secret-tok\r\nX-Injected: yes".to_owned(),
+        )]);
+        let error =
+            apply_resolved_env_headers(&mut headers, &env_headers, None, &resolved).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidConfig);
+        assert!(error.message.contains("BAD_VAL"));
+        assert!(!error.message.contains("secret-tok"));
+        assert!(!error.message.contains("X-Injected"));
+    }
+
+    #[test]
+    fn rejects_malformed_or_incomplete_env_resolution_records_without_leaking_values() {
+        let mut truncated = b"SET\0SECRET\x0050\0top-secret-partial".to_vec();
+        let error = parse_resolved_env_vars(&truncated, &["SECRET".to_owned()]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ProtocolError);
+        assert!(!error.message.contains("top-secret-partial"));
+
+        truncated.clear();
+        set_record(&mut truncated, "UNEXPECTED", b"val");
+        let error = parse_resolved_env_vars(&truncated, &["EXPECTED".to_owned()]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ProtocolError);
+
+        let error = parse_resolved_env_vars(b"", &["EXPECTED".to_owned()]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ProtocolError);
+
+        let mut duplicate = Vec::new();
+        set_record(&mut duplicate, "DUP", b"a");
+        set_record(&mut duplicate, "DUP", b"b");
+        let error = parse_resolved_env_vars(&duplicate, &["DUP".to_owned()]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ProtocolError);
+    }
+
+    #[test]
+    fn collects_requested_env_vars_and_skips_overridden_bearer_token() {
+        let mut server = DiscoveredMcpServer {
+            name: "http-srv".into(),
+            transport: RemoteMcpTransportKind::Http,
+            explicit_transport: true,
+            source: "codex_user".into(),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            url: Some("http://127.0.0.1:8080/mcp".into()),
+            headers: BTreeMap::new(),
+            env_headers: BTreeMap::from([
+                ("X-B".to_owned(), "VAR_B".to_owned()),
+                ("X-A".to_owned(), "VAR_A".to_owned()),
+            ]),
+            bearer_token_env_var: Some("BEARER_VAR".to_owned()),
+            startup_timeout_ms: None,
+            tool_timeout_ms: None,
+        };
+        assert_eq!(
+            collect_requested_env_vars(&server).unwrap(),
+            vec![
+                "BEARER_VAR".to_owned(),
+                "VAR_A".to_owned(),
+                "VAR_B".to_owned(),
+            ]
+        );
+
+        server
+            .headers
+            .insert("authorization".to_owned(), "Custom static".to_owned());
+        assert_eq!(
+            collect_requested_env_vars(&server).unwrap(),
+            vec!["VAR_A".to_owned(), "VAR_B".to_owned()]
+        );
     }
 }
