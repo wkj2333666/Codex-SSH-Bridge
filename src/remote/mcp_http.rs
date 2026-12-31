@@ -20,7 +20,9 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{BridgeError, BridgeResult, ErrorCode};
-use crate::mcp::{RequestId, method_not_found_response, parse_strict_json, result_response};
+use crate::mcp::{
+    RequestId, method_not_found_response, parse_strict_remote_mcp_json, result_response,
+};
 use crate::ssh::ForwardTransport;
 
 use super::mcp_config::RemoteMcpTransportKind;
@@ -686,7 +688,7 @@ impl StreamableState {
         match content_type.as_deref() {
             Some("application/json") => {
                 let bytes = response.body.read_all_bounded(MAX_BODY_BYTES).await?;
-                let value = parse_strict_json(&bytes)
+                let value = parse_strict_remote_mcp_json(&bytes)
                     .map_err(|_| protocol_error("remote MCP sent invalid JSON"))?;
                 match classify_jsonrpc_message(value)? {
                     JsonRpcMessage::Response { id, result } if id == expected_id => *result,
@@ -704,7 +706,7 @@ impl StreamableState {
                     if event.data.trim().is_empty() {
                         continue;
                     }
-                    let value = parse_strict_json(event.data.as_bytes())
+                    let value = parse_strict_remote_mcp_json(event.data.as_bytes())
                         .map_err(|_| protocol_error("remote MCP sent invalid JSON"))?;
                     match classify_jsonrpc_message(value)? {
                         JsonRpcMessage::Notification { method } => {
@@ -1099,7 +1101,7 @@ impl LegacySseState {
                         if response.content_type_essence().as_deref() == Some("application/json") {
                             let bytes = response.body.read_all_bounded(MAX_BODY_BYTES).await?;
                             if !bytes.iter().all(u8::is_ascii_whitespace) {
-                                let value = parse_strict_json(&bytes)
+                                let value = parse_strict_remote_mcp_json(&bytes)
                                     .map_err(|_| protocol_error("remote MCP sent invalid JSON"))?;
                                 if let Some(inline_reply) =
                                     try_extract_matching_response(value, id)?
@@ -1303,7 +1305,7 @@ async fn run_legacy_sse_reader(
             continue;
         }
 
-        let value = match parse_strict_json(event.data.as_bytes()) {
+        let value = match parse_strict_remote_mcp_json(event.data.as_bytes()) {
             Ok(value) => value,
             Err(_) => break protocol_error("remote MCP sent invalid JSON"),
         };
