@@ -332,7 +332,7 @@ impl ParsedConfigs {
             match config {
                 Some(config) => match config.into_server(name, source) {
                     ParsedServerEntry::Valid(server) => {
-                        self.servers.insert(server.name.clone(), server);
+                        self.servers.insert(server.name.clone(), *server);
                     }
                     ParsedServerEntry::Skip => {}
                     ParsedServerEntry::Invalid => self
@@ -355,7 +355,7 @@ fn json_object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
 }
 
 enum ParsedServerEntry {
-    Valid(DiscoveredMcpServer),
+    Valid(Box<DiscoveredMcpServer>),
     Skip,
     Invalid,
 }
@@ -382,7 +382,7 @@ impl ServerConfig {
             {
                 return ParsedServerEntry::Skip;
             }
-            return ParsedServerEntry::Valid(DiscoveredMcpServer {
+            return ParsedServerEntry::Valid(Box::new(DiscoveredMcpServer {
                 name,
                 transport: Stdio,
                 explicit_transport: false,
@@ -397,7 +397,7 @@ impl ServerConfig {
                 bearer_token_env_var: None,
                 startup_timeout_ms: timeout_ms(self.startup_timeout_sec, 120.0),
                 tool_timeout_ms: timeout_ms(self.tool_timeout_sec, 3600.0),
-            });
+            }));
         }
 
         let Some(url) = self.url else {
@@ -444,7 +444,7 @@ impl ServerConfig {
             return ParsedServerEntry::Invalid;
         }
 
-        ParsedServerEntry::Valid(DiscoveredMcpServer {
+        ParsedServerEntry::Valid(Box::new(DiscoveredMcpServer {
             name,
             transport,
             explicit_transport,
@@ -459,7 +459,7 @@ impl ServerConfig {
             bearer_token_env_var: self.bearer_token_env_var,
             startup_timeout_ms: timeout_ms(self.startup_timeout_sec, 120.0),
             tool_timeout_ms: timeout_ms(self.tool_timeout_sec, 3600.0),
-        })
+        }))
     }
 }
 

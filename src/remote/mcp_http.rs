@@ -500,7 +500,7 @@ fn serialize_json_body(value: &Value) -> BridgeResult<String> {
 // ============================================================================
 
 enum RequestOutcome {
-    Done(BridgeResult<Value>),
+    Done(Box<BridgeResult<Value>>),
     Cancelled,
     TimedOut,
 }
@@ -616,12 +616,12 @@ impl StreamableState {
 
         let outcome = tokio::select! {
             biased;
-            result = self.execute_post(id, &body) => RequestOutcome::Done(result),
+            result = self.execute_post(id, &body) => RequestOutcome::Done(Box::new(result)),
             () = cancel.cancelled() => RequestOutcome::Cancelled,
             () = sleep(duration) => RequestOutcome::TimedOut,
         };
         match outcome {
-            RequestOutcome::Done(result) => result,
+            RequestOutcome::Done(result) => *result,
             RequestOutcome::Cancelled => {
                 self.send_cancelled_notification(id, "cancelled by bridge caller")
                     .await;
@@ -689,7 +689,7 @@ impl StreamableState {
                 let value = parse_strict_json(&bytes)
                     .map_err(|_| protocol_error("remote MCP sent invalid JSON"))?;
                 match classify_jsonrpc_message(value)? {
-                    JsonRpcMessage::Response { id, result } if id == expected_id => result,
+                    JsonRpcMessage::Response { id, result } if id == expected_id => *result,
                     JsonRpcMessage::Response { .. } => Err(protocol_error(
                         "remote MCP HTTP response id did not match request",
                     )),
@@ -717,7 +717,7 @@ impl StreamableState {
                             self.send_server_reply(&reply).await?;
                         }
                         JsonRpcMessage::Response { id, result } if id == expected_id => {
-                            return result;
+                            return *result;
                         }
                         JsonRpcMessage::Response { .. } => {
                             return Err(protocol_error(
@@ -1127,14 +1127,14 @@ impl LegacySseState {
 
             tokio::select! {
                 biased;
-                result = request_fut => RequestOutcome::Done(result),
+                result = request_fut => RequestOutcome::Done(Box::new(result)),
                 () = cancel.cancelled() => RequestOutcome::Cancelled,
                 () = sleep(duration) => RequestOutcome::TimedOut,
             }
         };
 
         match outcome {
-            RequestOutcome::Done(result) => result,
+            RequestOutcome::Done(result) => *result,
             RequestOutcome::Cancelled => {
                 guard.remove_now();
                 self.send_cancelled_notification(id, "cancelled by bridge caller")
@@ -1354,7 +1354,7 @@ async fn run_legacy_sse_reader(
                     .waiters
                     .remove(&id);
                 if let Some(waiter) = waiter {
-                    let _ = waiter.send(result);
+                    let _ = waiter.send(*result);
                 }
             }
         }
@@ -1407,7 +1407,7 @@ enum JsonRpcMessage {
     },
     Response {
         id: u64,
-        result: BridgeResult<Value>,
+        result: Box<BridgeResult<Value>>,
     },
 }
 
@@ -1444,7 +1444,10 @@ fn classify_jsonrpc_message(message: Value) -> BridgeResult<JsonRpcMessage> {
         }
         _ => return Err(invalid()),
     };
-    Ok(JsonRpcMessage::Response { id, result })
+    Ok(JsonRpcMessage::Response {
+        id,
+        result: Box::new(result),
+    })
 }
 
 fn try_extract_matching_response(
@@ -1459,7 +1462,7 @@ fn try_extract_matching_response(
         return Ok(None);
     }
     match classify_jsonrpc_message(value)? {
-        JsonRpcMessage::Response { id, result } if id == expected_id => Ok(Some(result)),
+        JsonRpcMessage::Response { id, result } if id == expected_id => Ok(Some(*result)),
         JsonRpcMessage::Response { .. } => Err(protocol_error(
             "remote MCP HTTP response id did not match request",
         )),

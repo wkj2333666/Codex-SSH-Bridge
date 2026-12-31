@@ -778,7 +778,7 @@ struct ProcessLaunch {
 }
 
 enum LaunchBackend {
-    Stdio(ProcessLaunch),
+    Stdio(Box<ProcessLaunch>),
     Http(Arc<HttpMcpSession>),
 }
 
@@ -1577,7 +1577,7 @@ impl RemoteMcpManager {
                 let process = {
                     let mut manager = self.registry.lock().expect("MCP registry poisoned");
                     let process = Arc::new(McpProcess::spawn(
-                        process_launch,
+                        *process_launch,
                         Arc::downgrade(&self.registry),
                         key.clone(),
                     )?);
@@ -1907,12 +1907,12 @@ async fn launch_remote(
                     .cloned()
                     .collect();
                 Ok((
-                    LaunchBackend::Stdio(ProcessLaunch {
+                    LaunchBackend::Stdio(Box::new(ProcessLaunch {
                         child,
                         bootstrap: Some(bootstrap),
                         secrets,
                         transport: Some(transport),
-                    }),
+                    })),
                     server.startup_timeout_ms,
                     server.tool_timeout_ms,
                 ))
@@ -2404,12 +2404,12 @@ if mode == "ignore_eof":
             .spawn()
             .expect("spawn local mock MCP server");
         Launch {
-            backend: LaunchBackend::Stdio(ProcessLaunch {
+            backend: LaunchBackend::Stdio(Box::new(ProcessLaunch {
                 child,
                 bootstrap: None,
                 secrets: vec!["SECRET_TOKEN".into(), "private-secret".into()],
                 transport: None,
-            }),
+            })),
             context: context(),
             warnings: Vec::new(),
             startup_timeout_ms: Some(TEST_TIMEOUT.as_millis() as u64),
@@ -2878,12 +2878,12 @@ for line in sys.stdin:
                 .spawn()
                 .unwrap();
                 Ok(Launch {
-                    backend: LaunchBackend::Stdio(ProcessLaunch {
+                    backend: LaunchBackend::Stdio(Box::new(ProcessLaunch {
                         child,
                         bootstrap: Some(bootstrap),
                         secrets: vec![environment.clone()],
                         transport: None,
-                    }),
+                    })),
                     context: context(),
                     warnings: Vec::new(),
                     startup_timeout_ms: Some(TEST_TIMEOUT.as_millis() as u64),
@@ -3106,7 +3106,7 @@ mod env_header_tests {
 
     #[test]
     fn rejects_malformed_or_incomplete_env_resolution_records_without_leaking_values() {
-        let mut truncated = b"SET\0SECRET\050\0top-secret-partial".to_vec();
+        let mut truncated = b"SET\0SECRET\x0050\0top-secret-partial".to_vec();
         let error = parse_resolved_env_vars(&truncated, &["SECRET".to_owned()]).unwrap_err();
         assert_eq!(error.code, ErrorCode::ProtocolError);
         assert!(!error.message.contains("top-secret-partial"));
