@@ -178,16 +178,17 @@ mcp_token=
 mcp_exports=
 set --
 
+mcp_sq=$(printf '\047')
+mcp_dq=$(printf '\042')
 mcp_quote() {
-    printf "'"
+    printf '%s' "$mcp_sq"
     while :; do
         case $1 in
-            *"'"*)
-                printf '%s' "${1%%\'*}"
-                printf '%s' "'\\''"
-                set -- "${1#*\'}"
+            *"$mcp_sq"*)
+                printf '%s%s%s%s%s%s' "${1%%$mcp_sq*}" "$mcp_sq" "$mcp_dq" "$mcp_sq" "$mcp_dq" "$mcp_sq"
+                set -- "${1#*$mcp_sq}"
                 ;;
-            *) printf "%s'" "$1"; return ;;
+            *) printf '%s%s' "$1" "$mcp_sq"; return ;;
         esac
     done
 }
@@ -223,25 +224,38 @@ fi
 if [ -n "$mcp_shell" ] && [ -x "$mcp_shell" ]; then
     # Only the explicit PATH print goes into the substitution. Login startup
     # files use stderr, and the saved protocol descriptor is closed here.
-    if mcp_path=$(
-        exec 3>&- 4>&1 1>&2
-        "$mcp_shell" -lc 'printf "%s." "$PATH" >&4' </dev/null
-    ); then
-        case $mcp_path in *.) PATH=${mcp_path%.}; export PATH ;; esac
-    fi
+    mcp_shell_base=${mcp_shell##*/}
+    case $mcp_shell_base in
+        sh|bash|dash|ash|ksh|mksh|zsh)
+            if mcp_path=$(
+                exec 3>&- 4>&1 1>&2
+                "$mcp_shell" -lc 'printf "%s." "$PATH" >&4' </dev/null
+            ); then
+                case $mcp_path in *.) PATH=${mcp_path%.}; export PATH ;; esac
+            fi
+            ;;
+        fish)
+            if mcp_path=$(
+                exec 3>&- 4>&1 1>&2
+                "$mcp_shell" -lc 'printf "%s." (string join : -- $PATH) >&4' </dev/null
+            ); then
+                case $mcp_path in *.) PATH=${mcp_path%.}; export PATH ;; esac
+            fi
+            ;;
+    esac
 fi
 
 case $mcp_cwd in
     '') mcp_cwd=$mcp_home ;;
-    '~/'*) mcp_cwd=$mcp_home/${mcp_cwd#\~/} ;;
+    '~/'*) mcp_cwd=$mcp_home/${mcp_cwd#??} ;;
 esac
 case $mcp_cwd in /*) ;; *) mcp_cwd=./$mcp_cwd ;; esac
 mcp_command=$1
 shift
-case $mcp_command in '~/'*) mcp_command=$mcp_home/${mcp_command#\~/} ;; esac
+case $mcp_command in '~/'*) mcp_command=$mcp_home/${mcp_command#??} ;; esac
 set -- "$mcp_cwd" "$mcp_token" "$mcp_command" "$@"
-unset mcp_cwd mcp_home mcp_token mcp_kind mcp_first mcp_second mcp_key \
-    mcp_value mcp_arg mcp_shell mcp_passwd mcp_path mcp_command
+unset mcp_cwd mcp_home mcp_token mcp_kind mcp_first mcp_second mcp_key
+unset mcp_value mcp_arg mcp_shell mcp_shell_base mcp_passwd mcp_path mcp_command mcp_sq mcp_dq
 if [ -n "$mcp_exports" ]; then
     eval "unset mcp_exports; export $mcp_exports" || exit 1
 fi
@@ -354,6 +368,11 @@ case $__mcp_shell_base in
     sh|bash|dash|ash|ksh|mksh|zsh)
         if [ -x "$__mcp_shell" ]; then
             "$__mcp_shell" -lc '__mcp_s=$1; shift; exec sh -c "$__mcp_s" _ "$@"' _ "$__mcp_emit" "$@" </dev/null && exit 0
+        fi
+        ;;
+    fish)
+        if [ -x "$__mcp_shell" ]; then
+            "$__mcp_shell" -lc 'exec sh -c $argv[1] _ $argv[2..-1]' -- "$__mcp_emit" "$@" </dev/null && exit 0
         fi
         ;;
 esac
@@ -2992,6 +3011,103 @@ for line in sys.stdin:
         assert_eq!(error.code, ErrorCode::InvalidConfig);
         assert!(error.message.contains("UNSET_MCP_TOKEN"));
     }
+
+    #[tokio::test]
+    async fn bootstrap_and_resolve_env_support_fish_login_shell() {
+        let temp = tempfile::tempdir().unwrap();
+        let fake_fish = temp.path().join("fish");
+        let bin_dir = temp.path().join("fish-bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let fish_path = format!("{}:{path}", bin_dir.display());
+        std::fs::write(
+            &fake_fish,
+            format!(
+                "#!/bin/sh\nprintf 'fish login banner\\n'\nif [ \"$1\" = '-lc' ] && [ \"$2\" = 'printf \"%s.\" (string join : -- $PATH) >&4' ]; then\n    printf '%s.' '{fish_path}' >&4\n    exit 0\nfi\nif [ \"$1\" = '-lc' ] && [ \"$2\" = 'exec sh -c $argv[1] _ $argv[2..-1]' ] && [ \"$3\" = '--' ]; then\n    shift 3\n    export FISH_LOGIN_TOKEN='fish-secret-val'\n    script=$1\n    shift\n    exec /bin/sh -c \"$script\" _ \"$@\"\nfi\nexit 99\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_fish, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let script = temp.path().join("fish-server.py");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    frame = json.loads(line)
+    method = frame.get("method")
+    id = frame.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": "2025-11-25", "capabilities": {}}}) + "\n")
+    elif method == "tools/list":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": id, "result": {"tools": []}}) + "\n")
+    elif method == "tools/call":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": id, "result": {
+            "path": os.environ.get("PATH"),
+            "quoted": os.environ.get("QUOTED"),
+        }}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut server = bootstrap_config(script.to_str().unwrap().into(), Vec::new());
+        let quoted_val = "a'b\"c$d\\e\nf";
+        server.env.insert("QUOTED".into(), quoted_val.into());
+        let bootstrap = Bootstrap::new(&server, Some(temp.path().to_str().unwrap())).unwrap();
+
+        let manager = RemoteMcpManager::default();
+        let lease = manager
+            .get_or_start(
+                &key("fish-bootstrap"),
+                &CancellationToken::new(),
+                || async {
+                    let child = piped(
+                        Command::new("sh")
+                            .arg("-c")
+                            .arg(format!("exec sh -c {}", shell_word(BOOTSTRAP).unwrap()))
+                            .env("SHELL", &fake_fish),
+                    )
+                    .spawn()
+                    .unwrap();
+                    Ok(Launch {
+                        backend: LaunchBackend::Stdio(Box::new(ProcessLaunch {
+                            child,
+                            bootstrap: Some(bootstrap),
+                            secrets: Vec::new(),
+                            transport: None,
+                        })),
+                        context: context(),
+                        warnings: Vec::new(),
+                        startup_timeout_ms: Some(TEST_TIMEOUT.as_millis() as u64),
+                        tool_timeout_ms: None,
+                    })
+                },
+            )
+            .await
+            .unwrap();
+        let result = echo(&lease).await;
+        assert_eq!(result["path"], fish_path);
+        assert_eq!(result["quoted"], quoted_val);
+        manager.shutdown().await;
+
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(RESOLVE_ENV_SCRIPT)
+            .arg("codex-ssh-bridge-op")
+            .arg("FISH_LOGIN_TOKEN")
+            .env("SHELL", &fake_fish)
+            .env_remove("FISH_LOGIN_TOKEN")
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        let resolved =
+            parse_resolved_env_vars(&output.stdout, &["FISH_LOGIN_TOKEN".to_owned()]).unwrap();
+        assert_eq!(resolved["FISH_LOGIN_TOKEN"], "fish-secret-val");
+    }
 }
 
 #[cfg(test)]
@@ -3124,6 +3240,23 @@ mod env_header_tests {
         set_record(&mut duplicate, "DUP", b"b");
         let error = parse_resolved_env_vars(&duplicate, &["DUP".to_owned()]).unwrap_err();
         assert_eq!(error.code, ErrorCode::ProtocolError);
+    }
+
+    #[test]
+    fn remote_scripts_avoid_fish_single_quote_escape_sequences() {
+        for (name, script) in [
+            ("BOOTSTRAP", BOOTSTRAP),
+            ("RESOLVE_ENV_SCRIPT", RESOLVE_ENV_SCRIPT),
+        ] {
+            assert!(
+                !script.contains("\\'"),
+                "{name} must not contain \\' because fish unescapes it inside single quotes"
+            );
+            assert!(
+                !script.contains("\\\\"),
+                "{name} must not contain \\\\ because fish unescapes it inside single quotes"
+            );
+        }
     }
 
     #[test]
